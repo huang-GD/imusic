@@ -8,6 +8,7 @@ struct iMusicApp: App {
   @StateObject private var downloadManager: DownloadManager
   @StateObject private var tasteProfile: TasteProfileStore
   @StateObject private var playerManager: AudioPlayerManager
+  @StateObject private var updateChecker: AppUpdateChecker
 
   init() {
     let search = MusicSearchService()
@@ -22,6 +23,7 @@ struct iMusicApp: App {
       downloadManager: downloads,
       tasteProfile: taste
     )
+    let updater = AppUpdateChecker()
 
     self.searchService = search
     _sourceManager = StateObject(wrappedValue: sources)
@@ -29,6 +31,7 @@ struct iMusicApp: App {
     _downloadManager = StateObject(wrappedValue: downloads)
     _tasteProfile = StateObject(wrappedValue: taste)
     _playerManager = StateObject(wrappedValue: player)
+    _updateChecker = StateObject(wrappedValue: updater)
   }
 
   var body: some Scene {
@@ -39,6 +42,10 @@ struct iMusicApp: App {
         .environmentObject(downloadManager)
         .environmentObject(tasteProfile)
         .environmentObject(playerManager)
+        .environmentObject(updateChecker)
+        .task {
+          await updateChecker.checkSilently()
+        }
     }
   }
 }

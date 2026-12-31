@@ -74,6 +74,8 @@ final class iMusicTests: XCTestCase {
     XCTAssertEqual(profile.summary.last30DaysHeatmap.count, 30)
     XCTAssertTrue(profile.artistAffinity(for: "周杰伦") > profile.artistAffinity(for: "路人歌手"))
     XCTAssertFalse(MusicChart.featured.isEmpty)
+    XCTAssertTrue(AppUpdateChecker.isNewer(remote: "1.2.0", than: "1.1.0"))
+    XCTAssertFalse(AppUpdateChecker.isNewer(remote: "1.2.0", than: "1.2.0"))
 
     let next = SmartShuffleEngine.pickNext(
       from: [favSong, skipSong],

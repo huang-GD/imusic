@@ -1,7 +1,7 @@
 import AVKit
 import SwiftUI
 
-/// Full standalone Player tab (no sheet, no pull-down dismiss).
+/// Full standalone Player tab with distinct immersive Playing vs Paused visual states.
 struct NowPlayingView: View {
   let onJumpToDiscover: () -> Void
 
@@ -15,20 +15,44 @@ struct NowPlayingView: View {
   @State private var showQueueSheet = false
   @State private var showAddToPlaylist = false
   @State private var showPosterSheet = false
+  @State private var auraPulse = false
 
   var body: some View {
     let song = player.currentSong
+    let playing = player.isPlaying
+
     ZStack {
-      IMusicPalette.ambientBackground(for: song?.name ?? "iMusic")
+      // Base dark backdrop + breathing ambient aura that dims & desaturates when paused
+      Color(red: 0.05, green: 0.05, blue: 0.08)
         .ignoresSafeArea()
+
+      IMusicPalette.ambientBackground(for: song?.name ?? "iMusic")
+        .opacity(playing ? (auraPulse ? 1.0 : 0.85) : 0.36)
+        .saturation(playing ? 1.15 : 0.35)
+        .scaleEffect(playing ? (auraPulse ? 1.06 : 1.0) : 0.96)
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.55), value: playing)
+        .onAppear {
+          withAnimation(.easeInOut(duration: 4.5).repeatForever(autoreverses: true)) {
+            auraPulse = true
+          }
+        }
 
       if let s = song {
         VStack(spacing: 0) {
-          // Top Status & Quick Tools
+          // Top Status Pill (Live animated EQ when playing, muted when paused) + Tools
           HStack(spacing: 8) {
-            Text("落雪音源 · \(s.platform.displayName)")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.white.opacity(0.75))
+            HStack(spacing: 6) {
+              MiniEqualizerBars(isAnimating: playing)
+              Text(playing ? "正在播放 · \(s.platform.displayName)" : "已暂停 · \(s.platform.displayName)")
+                .font(.system(size: 11.5, weight: .bold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(playing ? IMusicPalette.accent.opacity(0.28) : Color.white.opacity(0.11))
+            .foregroundStyle(playing ? Color(red: 1, green: 0.89, blue: 0.91) : .white.opacity(0.62))
+            .clipShape(Capsule())
+            .animation(.easeInOut(duration: 0.3), value: playing)
 
             Spacer()
 
@@ -39,13 +63,13 @@ struct NowPlayingView: View {
               HStack(spacing: 4) {
                 Image(systemName: "car.fill")
                   .font(.system(size: 11))
-                Text(player.lockScreenLyricsEnabled ? "车载词 开" : "车载词")
+                Text(player.lockScreenLyricsEnabled ? "车载词" : "车载词")
                   .font(.system(size: 11, weight: .semibold))
               }
               .padding(.horizontal, 9)
               .padding(.vertical, 5)
-              .background(player.lockScreenLyricsEnabled ? Color.green.opacity(0.28) : Color.white.opacity(0.14))
-              .foregroundStyle(player.lockScreenLyricsEnabled ? Color(red: 0.65, green: 0.98, blue: 0.78) : .white.opacity(0.85))
+              .background(player.lockScreenLyricsEnabled ? Color.green.opacity(0.28) : Color.white.opacity(0.12))
+              .foregroundStyle(player.lockScreenLyricsEnabled ? Color(red: 0.65, green: 0.98, blue: 0.78) : .white.opacity(0.75))
               .clipShape(Capsule())
             }
 
@@ -60,15 +84,15 @@ struct NowPlayingView: View {
               }
               .padding(.horizontal, 9)
               .padding(.vertical, 5)
-              .background(Color.white.opacity(0.14))
+              .background(Color.white.opacity(0.13))
               .foregroundStyle(.white.opacity(0.9))
               .clipShape(Capsule())
             }
           }
-          .padding(.horizontal, 24)
+          .padding(.horizontal, 22)
           .padding(.top, 12)
 
-          // Stage: Artwork or Isolated High-FPS Lyrics Scroll
+          // Stage: Artwork or Isolated Lyrics
           if showLyrics {
             PlayerLyricsScrollView(
               lyrics: player.lyrics,
@@ -78,7 +102,7 @@ struct NowPlayingView: View {
             )
             .transition(.opacity)
           } else {
-            artworkStage(song: s)
+            artworkStage(song: s, playing: playing)
               .transition(.opacity)
           }
 
@@ -88,11 +112,11 @@ struct NowPlayingView: View {
               VStack(alignment: .leading, spacing: 3) {
                 Text(s.name)
                   .font(.title2.bold())
-                  .foregroundStyle(.white)
+                  .foregroundStyle(playing ? .white : .white.opacity(0.84))
                   .lineLimit(1)
                 Text(s.artist)
                   .font(.body)
-                  .foregroundStyle(.white.opacity(0.72))
+                  .foregroundStyle(.white.opacity(playing ? 0.74 : 0.56))
                   .lineLimit(1)
               }
               Spacer()
@@ -103,7 +127,7 @@ struct NowPlayingView: View {
                 } label: {
                   Image(systemName: libraryStore.isFavorite(s) ? "heart.fill" : "heart")
                     .font(.system(size: 20))
-                    .foregroundStyle(libraryStore.isFavorite(s) ? IMusicPalette.accent : .white.opacity(0.78))
+                    .foregroundStyle(libraryStore.isFavorite(s) ? IMusicPalette.accent : .white.opacity(0.76))
                 }
 
                 Button {
@@ -113,7 +137,7 @@ struct NowPlayingView: View {
                 } label: {
                   Image(systemName: downloadManager.isDownloaded(s) ? "checkmark.circle.fill" : "arrow.down.circle")
                     .font(.system(size: 20))
-                    .foregroundStyle(downloadManager.isDownloaded(s) ? .green : .white.opacity(0.78))
+                    .foregroundStyle(downloadManager.isDownloaded(s) ? .green : .white.opacity(0.76))
                 }
 
                 Button {
@@ -121,7 +145,7 @@ struct NowPlayingView: View {
                 } label: {
                   Image(systemName: "text.badge.plus")
                     .font(.system(size: 19))
-                    .foregroundStyle(.white.opacity(0.78))
+                    .foregroundStyle(.white.opacity(0.76))
                 }
               }
             }
@@ -147,7 +171,7 @@ struct NowPlayingView: View {
               player.seek(to: target)
             }
 
-            // Transport Controls (2 Modes Only: Smart Shuffle <-> Repeat One)
+            // Transport Controls (Main Play Button visually shifts between Active Glass & Paused Crimson Call-to-Action)
             HStack {
               Button {
                 player.togglePlayMode()
@@ -176,18 +200,25 @@ struct NowPlayingView: View {
                 player.togglePlayPause()
               } label: {
                 ZStack {
+                  if !playing && !player.isLoadingTrack {
+                    Circle()
+                      .fill(IMusicPalette.accent.opacity(0.26))
+                      .frame(width: 80, height: 80)
+                  }
                   Circle()
-                    .fill(Color.white.opacity(0.18))
+                    .fill(playing ? Color.white.opacity(0.18) : IMusicPalette.accent)
                     .frame(width: 66, height: 66)
+                    .shadow(color: playing ? .clear : IMusicPalette.accent.opacity(0.45), radius: 14, y: 4)
                   if player.isLoadingTrack {
                     ProgressView().tint(.white)
                   } else {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: playing ? "pause.fill" : "play.fill")
                       .font(.system(size: 28, weight: .bold))
                       .foregroundStyle(.white)
-                      .offset(x: player.isPlaying ? 0 : 2)
+                      .offset(x: playing ? 0 : 2)
                   }
                 }
+                .animation(.spring(response: 0.35, dampingFraction: 0.78), value: playing)
               }
 
               Spacer()
@@ -249,7 +280,7 @@ struct NowPlayingView: View {
             }
           }
           .padding(.horizontal, 24)
-          .padding(.bottom, 96) // Clear space for custom 5-tab bottom bar
+          .padding(.bottom, 96)
         }
       } else {
         emptyPlayerState
@@ -313,21 +344,51 @@ struct NowPlayingView: View {
     .padding(.bottom, 80)
   }
 
-  private func artworkStage(song: Song) -> some View {
+  private func artworkStage(song: Song, playing: Bool) -> some View {
     VStack {
       Spacer(minLength: 8)
-      ArtworkView(
-        urlString: song.coverURL,
-        title: song.name,
-        size: 258,
-        cornerRadius: 20
-      )
-      .shadow(color: .black.opacity(0.45), radius: 26, y: 12)
-      .scaleEffect(player.isPlaying ? 1.0 : 0.87)
-      .animation(.spring(response: 0.45, dampingFraction: 0.8), value: player.isPlaying)
+      ZStack {
+        ArtworkView(
+          urlString: song.coverURL,
+          title: song.name,
+          size: 262,
+          cornerRadius: 22
+        )
+        .brightness(playing ? 0 : -0.14)
+        .saturation(playing ? 1.04 : 0.72)
+        .shadow(
+          color: playing ? IMusicPalette.accent.opacity(0.36) : .black.opacity(0.35),
+          radius: playing ? 30 : 12,
+          y: playing ? 16 : 6
+        )
+
+        // Subtle frosted resume overlay when paused
+        if !playing && !player.isLoadingTrack {
+          RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .fill(Color.black.opacity(0.24))
+            .frame(width: 262, height: 262)
+            .overlay {
+              ZStack {
+                Circle()
+                  .fill(.ultraThinMaterial)
+                  .frame(width: 68, height: 68)
+                  .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                Image(systemName: "play.fill")
+                  .font(.system(size: 26, weight: .bold))
+                  .foregroundStyle(.white)
+                  .offset(x: 2)
+              }
+            }
+            .transition(.opacity)
+        }
+      }
+      .scaleEffect(playing ? 1.0 : 0.83)
+      .animation(.spring(response: 0.45, dampingFraction: 0.78), value: playing)
       .onTapGesture {
-        withAnimation(.easeInOut(duration: 0.24)) {
-          showLyrics = true
+        if playing {
+          withAnimation(.easeInOut(duration: 0.24)) { showLyrics = true }
+        } else {
+          player.togglePlayPause()
         }
       }
       Spacer(minLength: 8)
@@ -345,7 +406,39 @@ struct NowPlayingView: View {
   }
 }
 
-/// Isolated subview observing 0.4s playback progress ticks.
+/// Animated 3-bar equalizer indicator for Playing vs static flat dots when Paused.
+private struct MiniEqualizerBars: View {
+  let isAnimating: Bool
+  @State private var phase = false
+
+  var body: some View {
+    HStack(alignment: .bottom, spacing: 2) {
+      bar(minH: 4, maxH: 11, delay: 0.0)
+      bar(minH: 5, maxH: 13, delay: 0.16)
+      bar(minH: 3, maxH: 9, delay: 0.30)
+    }
+    .frame(height: 13)
+    .onAppear {
+      withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+        phase = true
+      }
+    }
+  }
+
+  private func bar(minH: CGFloat, maxH: CGFloat, delay: Double) -> some View {
+    Capsule()
+      .fill(isAnimating ? IMusicPalette.accent : Color.white.opacity(0.45))
+      .frame(width: 2.4, height: isAnimating ? (phase ? maxH : minH) : 3.5)
+      .animation(
+        isAnimating
+          ? .easeInOut(duration: 0.48).repeatForever(autoreverses: true).delay(delay)
+          : .easeOut(duration: 0.2),
+        value: phase
+      )
+      .animation(.easeOut(duration: 0.2), value: isAnimating)
+  }
+}
+
 private struct PlayerProgressBarView: View {
   @ObservedObject var progress: PlaybackProgressStore
   let onSeek: (TimeInterval) -> Void
@@ -388,7 +481,6 @@ private struct PlayerProgressBarView: View {
   }
 }
 
-/// Isolated subview observing active lyric index without re-rendering parent player chrome.
 private struct PlayerLyricsScrollView: View {
   let lyrics: [LyricLine]
   @ObservedObject var progress: PlaybackProgressStore

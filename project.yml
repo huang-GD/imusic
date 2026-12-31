@@ -14,8 +14,8 @@ settings:
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGN_IDENTITY: ""
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "3"
 
 targets:
   iMusic:
@@ -41,6 +41,9 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryAddUsageDescription: "用于将你生成的精美歌词海报卡片保存到系统相册。"
+        LSApplicationQueriesSchemes:
+          - sidestore
+          - altstore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.huanggd.imusic
