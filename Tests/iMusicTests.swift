@@ -80,10 +80,14 @@ final class iMusicTests: XCTestCase {
     let next = SmartShuffleEngine.pickNext(
       from: [favSong, skipSong],
       current: skipSong,
-      recentSongIDs: [],
+      recentTrackKeys: [skipSong.normalizedTrackKey],
       favoriteIDs: [favSong.id],
       profile: profile
     )
     XCTAssertEqual(next?.song.id, favSong.id)
+
+    let dupQQ = Song(platform: .tx, songmid: "tx_99", name: "晴天 (Live)", artist: "周杰伦")
+    let deduped = SmartShuffleEngine.deduplicate([favSong, dupQQ])
+    XCTAssertEqual(deduped.count, 1)
   }
 }

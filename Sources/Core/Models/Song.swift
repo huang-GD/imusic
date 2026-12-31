@@ -171,6 +171,33 @@ struct Song: Identifiable, Codable, Hashable, Sendable {
     return parts.isEmpty ? [artist] : parts
   }
 
+  /// Cross-platform canonical fingerprint (title + primary artist) to deduplicate
+  /// identical tracks returned by Netease / QQ / Kuwo / Kugou.
+  var normalizedTrackKey: String {
+    let cleanTitle = Self.normalizeText(stripBracketedSuffix(name))
+    let cleanArtist = Self.normalizeText(primaryArtists.first ?? artist)
+    return "\(cleanTitle)|\(cleanArtist)"
+  }
+
+  private func stripBracketedSuffix(_ input: String) -> String {
+    var result = input
+    let patterns = [#"\([^)]*\)"#, #"（[^）]*）"#, #"\[[^\]]*\]"#, #"【[^】]*】"#]
+    for p in patterns {
+      if let regex = try? NSRegularExpression(pattern: p) {
+        let range = NSRange(result.startIndex..., in: result)
+        result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+      }
+    }
+    return result
+  }
+
+  private static func normalizeText(_ input: String) -> String {
+    input
+      .lowercased()
+      .components(separatedBy: CharacterSet.alphanumerics.inverted)
+      .joined()
+  }
+
   var bestQualityLabel: String {
     if qualities.contains("flac24bit") { return "Hi-Res" }
     if qualities.contains("flac") { return "FLAC" }

@@ -6,33 +6,56 @@ enum MainTab: Int, CaseIterable {
   case player = 2
   case library = 3
   case sources = 4
+
+  var displayTitle: String {
+    switch self {
+    case .discover: return "发现"
+    case .roam: return "漫游"
+    case .player: return "音乐"
+    case .library: return "资料库"
+    case .sources: return "设置"
+    }
+  }
 }
 
-/// 5-Tab Center-C architecture without floating MiniPlayer:
-/// [Discover(Search+Charts)] [Roam FM] [Center Music Player] [Library(+Offline)] [Settings & Sources]
+/// 5-Tab Center-C architecture:
+/// Bottom 5-key bar is shown on Discover / Roam / Library / Settings,
+/// and smoothly hides away when entering the fullscreen immersive Player!
 struct RootTabView: View {
   let searchService: MusicSearchService
 
   @EnvironmentObject private var player: AudioPlayerManager
   @EnvironmentObject private var updateChecker: AppUpdateChecker
   @State private var selectedTab: MainTab = .discover
+  @State private var returnTab: MainTab = .discover
+
+  private var isPlayerOpen: Bool { selectedTab == .player }
 
   var body: some View {
     ZStack(alignment: .bottom) {
       ZStack {
-        SearchView(searchService: searchService, onOpenPlayer: { selectedTab = .player })
+        SearchView(searchService: searchService, onOpenPlayer: { openPlayer(from: .discover) })
           .opacity(selectedTab == .discover ? 1 : 0)
           .allowsHitTesting(selectedTab == .discover)
 
-        RoamView(onOpenPlayer: { selectedTab = .player })
+        RoamView(onOpenPlayer: { openPlayer(from: .roam) })
           .opacity(selectedTab == .roam ? 1 : 0)
           .allowsHitTesting(selectedTab == .roam)
 
-        NowPlayingView(onJumpToDiscover: { selectedTab = .discover })
-          .opacity(selectedTab == .player ? 1 : 0)
-          .allowsHitTesting(selectedTab == .player)
+        NowPlayingView(
+          returnTitle: returnTab.displayTitle,
+          onBack: { closePlayer() },
+          onJumpToDiscover: {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+              returnTab = .discover
+              selectedTab = .discover
+            }
+          }
+        )
+        .opacity(isPlayerOpen ? 1 : 0)
+        .allowsHitTesting(isPlayerOpen)
 
-        LibraryView(onOpenPlayer: { selectedTab = .player })
+        LibraryView(onOpenPlayer: { openPlayer(from: .library) })
           .opacity(selectedTab == .library ? 1 : 0)
           .allowsHitTesting(selectedTab == .library)
 
@@ -42,7 +65,16 @@ struct RootTabView: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-      CustomFiveTabBar(selectedTab: $selectedTab, hasUpdateBadge: updateChecker.hasUpdate)
+      // Hide the 5-key bottom tab bar cleanly whenever Player is active for full immersion
+      CustomFiveTabBar(
+        selectedTab: $selectedTab,
+        hasUpdateBadge: updateChecker.hasUpdate,
+        onTapCenterPlayer: { openPlayer(from: selectedTab == .player ? returnTab : selectedTab) }
+      )
+      .offset(y: isPlayerOpen ? 120 : 0)
+      .opacity(isPlayerOpen ? 0 : 1)
+      .allowsHitTesting(!isPlayerOpen)
+      .animation(.spring(response: 0.34, dampingFraction: 0.88), value: isPlayerOpen)
     }
     .ignoresSafeArea(.keyboard, edges: .bottom)
     .overlay(alignment: .top) {
@@ -61,15 +93,29 @@ struct RootTabView: View {
     }
     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: player.statusBanner)
   }
+
+  private func openPlayer(from tab: MainTab) {
+    if tab != .player {
+      returnTab = tab
+    }
+    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+      selectedTab = .player
+    }
+  }
+
+  private func closePlayer() {
+    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+      selectedTab = returnTab
+    }
+  }
 }
 
 private struct CustomFiveTabBar: View {
   @Binding var selectedTab: MainTab
   let hasUpdateBadge: Bool
+  let onTapCenterPlayer: () -> Void
 
   @EnvironmentObject private var player: AudioPlayerManager
-
-  private var isOnPlayer: Bool { selectedTab == .player }
 
   var body: some View {
     HStack(spacing: 0) {
@@ -79,10 +125,8 @@ private struct CustomFiveTabBar: View {
         song: player.currentSong,
         isPlaying: player.isPlaying,
         isSelected: selectedTab == .player,
-        isOnPlayer: isOnPlayer
-      ) {
-        selectedTab = .player
-      }
+        action: onTapCenterPlayer
+      )
       tabItem(.library, icon: "music.note.house.fill", title: "资料库")
       tabItem(.sources, icon: "gearshape.fill", title: "设置", showDot: hasUpdateBadge)
     }
@@ -90,24 +134,18 @@ private struct CustomFiveTabBar: View {
     .padding(.top, 7)
     .padding(.bottom, 6)
     .background {
-      if isOnPlayer {
-        Color(red: 0.06, green: 0.06, blue: 0.09).opacity(0.86)
-          .ignoresSafeArea(edges: .bottom)
-      } else {
-        Rectangle()
-          .fill(.ultraThinMaterial)
-          .ignoresSafeArea(edges: .bottom)
-      }
+      Rectangle()
+        .fill(.ultraThinMaterial)
+        .ignoresSafeArea(edges: .bottom)
     }
     .overlay(alignment: .top) {
       Divider()
-        .background(isOnPlayer ? Color.white.opacity(0.14) : Color.secondary.opacity(0.2))
+        .background(Color.secondary.opacity(0.2))
     }
   }
 
   private func tabItem(_ tab: MainTab, icon: String, title: String, showDot: Bool = false) -> some View {
     let active = selectedTab == tab
-    let inactiveColor: Color = isOnPlayer ? .white.opacity(0.55) : .secondary
     return Button {
       selectedTab = tab
     } label: {
@@ -125,7 +163,7 @@ private struct CustomFiveTabBar: View {
         Text(title)
           .font(.system(size: 10, weight: active ? .bold : .medium))
       }
-      .foregroundStyle(active ? IMusicPalette.accent : inactiveColor)
+      .foregroundStyle(active ? IMusicPalette.accent : .secondary)
       .frame(maxWidth: .infinity)
       .frame(height: 46)
       .contentShape(Rectangle())
@@ -134,13 +172,10 @@ private struct CustomFiveTabBar: View {
   }
 }
 
-/// Center spinning disc button that clearly distinguishes Playing (spinning + crimson halo)
-/// vs Paused (still + muted ring + mini play overlay).
 private struct CenterDiscTabButton: View {
   let song: Song?
   let isPlaying: Bool
   let isSelected: Bool
-  let isOnPlayer: Bool
   let action: () -> Void
 
   @State private var spinAngle: Double = 0
@@ -154,7 +189,7 @@ private struct CenterDiscTabButton: View {
               LinearGradient(
                 colors: isPlaying
                   ? [IMusicPalette.accent, Color(red: 1.0, green: 0.48, blue: 0.58)]
-                  : [Color.secondary.opacity(isSelected ? 0.55 : 0.35), Color.secondary.opacity(0.20)],
+                  : [Color.secondary.opacity(0.40), Color.secondary.opacity(0.22)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
               )
@@ -194,7 +229,7 @@ private struct CenterDiscTabButton: View {
 
         Text(caption)
           .font(.system(size: 9.5, weight: .bold))
-          .foregroundStyle(isPlaying ? IMusicPalette.accent : (isSelected ? (isOnPlayer ? .white : .primary) : (isOnPlayer ? .white.opacity(0.6) : .secondary)))
+          .foregroundStyle(isPlaying ? IMusicPalette.accent : .secondary)
           .lineLimit(1)
           .offset(y: -6)
       }

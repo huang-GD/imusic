@@ -19,16 +19,15 @@ enum RoamChannel: String, CaseIterable, Identifiable, Sendable {
 
   var subtitle: String {
     switch self {
-    case .comprehensive: return "歌手 + 风格 + 年代 综合加权"
-    case .favoriteArtists: return "围绕你听得最久的歌手联播"
-    case .goldenEra: return "重温你最偏爱年代的经典曲目"
-    case .freshExplore: return "同风格高匹配未听好歌发现"
+    case .comprehensive: return "不重复洗牌 · 融合偏好与精选榜单"
+    case .favoriteArtists: return "围绕偏爱歌手及同风格关联歌手联播"
+    case .goldenEra: return "重温你偏爱年代的高口碑经典"
+    case .freshExplore: return "跨风格宝藏新歌与热榜发现"
     }
   }
 }
 
-/// Taste-aware smart shuffle algorithm combining artist, genre, era, completion history,
-/// cooldown diversity, and 20% exploration.
+/// Hard-no-repeat weighted shuffle bag + cross-platform deduplication + diverse roaming expansion.
 @MainActor
 enum SmartShuffleEngine {
   struct Selection {
@@ -36,53 +35,128 @@ enum SmartShuffleEngine {
     let reason: String
   }
 
+  /// Related-artist expansion map so roaming never gets trapped in a single singer.
+  private static let relatedArtistGraph: [String: [String]] = [
+    "周杰伦": ["林俊杰", "陶喆", "王力宏", "方大同", "蔡依林", "潘玮柏", "南拳妈妈"],
+    "陈奕迅": ["张学友", "杨千嬅", "古巨基", "李克勤", "容祖儿", "Beyond", "林忆莲"],
+    "林俊杰": ["周杰伦", "王力宏", "陶喆", "孙燕姿", "梁静茹", "蔡健雅"],
+    "Beyond": ["张国荣", "谭咏麟", "陈奕迅", "许冠杰", "伍佰", "五月天"],
+    "王菲": ["莫文蔚", "林忆莲", "孙燕姿", "陈奕迅", "窦唯", "朴树"],
+    "五月天": ["苏打绿", "告五人", "草东没有派对", "逃跑计划", "伍佰", "林宥嘉"],
+    "毛不易": ["赵雷", "房东的猫", "李荣浩", "许巍", "朴树", "陈粒"],
+    "赵雷": ["毛不易", "宋冬野", "陈鸿宇", "许巍", "朴树", "房东的猫"],
+    "邓紫棋": ["林俊杰", "张靓颖", "薛之谦", "单依纯", "周深", "A-Lin"],
+    "薛之谦": ["李荣浩", "林宥嘉", "毛不易", "许嵩", "周兴哲", "汪苏泷"],
+    "许嵩": ["汪苏泷", "徐良", "周杰伦", "薛之谦", "银临", "周深"],
+    "周深": ["单依纯", "毛不易", "郁可唯", "张碧晨", "萨顶顶", "林俊杰"],
+    "Taylor Swift": ["Adele", "Ed Sheeran", "Lana Del Rey", "Coldplay", "Bruno Mars"],
+    "Coldplay": ["Imagine Dragons", "OneRepublic", "Maroon 5", "Ed Sheeran", "Linkin Park"],
+    "YOASOBI": ["米津玄师", "Aimer", "Official髭男dism", "RADWIMPS", "宇多田光"]
+  ]
+
+  /// Deduplicate identical tracks across Netease / QQ / Kuwo / Kugou using normalized title+artist key.
+  /// Prefers entries that have cover artwork and higher quality options.
+  static func deduplicate(_ songs: [Song]) -> [Song] {
+    var bestByKey: [String: Song] = [:]
+    var order: [String] = []
+
+    for song in songs {
+      let key = song.normalizedTrackKey
+      guard !key.isEmpty else { continue }
+      if let existing = bestByKey[key] {
+        if qualityRank(song) > qualityRank(existing) {
+          bestByKey[key] = song
+        }
+      } else {
+        bestByKey[key] = song
+        order.append(key)
+      }
+    }
+    return order.compactMap { bestByKey[$0] }
+  }
+
+  private static func qualityRank(_ song: Song) -> Int {
+    var rank = 0
+    if let cover = song.coverURL, !cover.isEmpty { rank += 10 }
+    if song.qualities.contains("flac24bit") { rank += 4 }
+    else if song.qualities.contains("flac") { rank += 3 }
+    else if song.qualities.contains("320k") { rank += 2 }
+    if song.publishYear != nil { rank += 2 }
+    return rank
+  }
+
+  /// True hard-no-repeat weighted shuffle bag.
+  /// - `recentTrackKeys`: normalized keys of recently played tracks (excluded hard until bag exhausts).
+  /// - Enforces artist diversity (no consecutive identical artist when alternatives exist).
   static func pickNext(
-    from candidates: [Song],
+    from rawCandidates: [Song],
     current: Song?,
-    recentSongIDs: [String],
+    recentTrackKeys: [String],
     favoriteIDs: Set<String>,
     profile: TasteProfileStore
   ) -> Selection? {
-    let pool = candidates.filter { $0.id != current?.id }
-    guard !pool.isEmpty else { return current.map { Selection(song: $0, reason: "✦ 继续聆听") } }
+    let uniquePool = deduplicate(rawCandidates)
+    guard !uniquePool.isEmpty else { return nil }
 
-    // 20% exploration chance when pool is sufficiently large
-    let explore = Double.random(in: 0..<1) < 0.20 && pool.count > 3
-
-    let recentSet = Set(recentSongIDs.suffix(8))
+    let currentKey = current?.normalizedTrackKey
     let currentArtists = Set(current?.primaryArtists ?? [])
 
+    // 1. Hard exclusion of all tracks played in the current shuffle bag (last 35 tracks)
+    let hardCooldown = Set(recentTrackKeys.suffix(35))
+    var eligible = uniquePool.filter { song in
+      let k = song.normalizedTrackKey
+      return k != currentKey && !hardCooldown.contains(k)
+    }
+
+    // If the entire bag has been exhausted, start a fresh bag excluding only the last 3 songs
+    if eligible.isEmpty {
+      let miniCooldown = Set(recentTrackKeys.suffix(3))
+      eligible = uniquePool.filter { song in
+        let k = song.normalizedTrackKey
+        return k != currentKey && !miniCooldown.contains(k)
+      }
+    }
+    if eligible.isEmpty {
+      eligible = uniquePool.filter { $0.normalizedTrackKey != currentKey }
+    }
+    if eligible.isEmpty {
+      return current.map { Selection(song: $0, reason: "✦ 继续聆听") }
+    }
+
+    // 2. Enforce artist diversity (avoid back-to-back songs by the exact same artist if others exist)
+    if !currentArtists.isEmpty {
+      let differentArtistPool = eligible.filter { currentArtists.isDisjoint(with: Set($0.primaryArtists)) }
+      if !differentArtistPool.isEmpty {
+        eligible = differentArtistPool
+      }
+    }
+
+    // 3. 30% true uniform exploration so shuffle genuinely feels fresh & unpredictable
+    let isPureExplore = Double.random(in: 0..<1) < 0.30 && eligible.count > 2
+
     var scored: [(song: Song, weight: Double, reason: String)] = []
-    for rawSong in pool {
+    for rawSong in eligible {
       let song = SongMetadataClassifier.enrich(rawSong)
       let artistScore = song.primaryArtists.map { profile.artistAffinity(for: $0) }.max() ?? 0
       let genreScore = song.genreTags.map { profile.genreAffinity(for: $0) }.max() ?? 0
       let era = MusicEra.from(year: song.publishYear)
       let eraScore = profile.eraAffinity(for: era)
-      let historyScore = max(-0.5, min(1.0, profile.songAffinity(for: song.id) / 8.0))
-      let favBonus = favoriteIDs.contains(song.id) ? 0.35 : 0.0
+      let historyScore = max(-0.5, min(1.0, profile.songAffinity(for: song.id) / 10.0))
+      let favBonus = favoriteIDs.contains(song.id) ? 0.25 : 0.0
 
-      // Core taste score: 40% Artist + 25% Genre + 15% Era + 20% History & Favorites
-      var composite = 0.40 * artistScore
+      // Gentle linear preference (avoids extreme exp() dominance that caused repetitive draws)
+      let composite = 0.35 * artistScore
         + 0.25 * genreScore
-        + 0.15 * eraScore
+        + 0.20 * eraScore
         + 0.20 * min(1.0, historyScore + favBonus)
 
-      // Cooldown penalties to prevent immediate repetition or artist fatigue
-      if recentSet.contains(song.id) {
-        composite -= 0.75
-      }
-      if !currentArtists.isEmpty && !currentArtists.isDisjoint(with: Set(song.primaryArtists)) {
-        composite -= 0.30
-      }
-
       let weight: Double
-      if explore {
-        // Exploration favors less-recently-played items while avoiding strongly disliked tracks
-        let novelty = recentSet.contains(song.id) ? 0.15 : 1.0
-        weight = max(0.05, novelty * (historyScore < -0.2 ? 0.2 : 1.0))
+      if isPureExplore {
+        // Pure exploration: uniform weight except heavily skipped songs get downweighted
+        weight = historyScore < -0.25 ? 0.25 : 1.0
       } else {
-        weight = max(0.05, exp(composite * 2.2))
+        // Smooth linear boost: preferred tracks ~1.5x-2.2x likely (never 10x monopolizing!)
+        weight = max(0.25, 1.0 + composite * 1.2)
       }
 
       let reason = buildReason(
@@ -92,12 +166,11 @@ enum SmartShuffleEngine {
         genreScore: genreScore,
         eraScore: eraScore,
         isFav: favoriteIDs.contains(song.id),
-        isExplore: explore
+        isExplore: isPureExplore
       )
       scored.append((song, weight, reason))
     }
 
-    // Weighted roulette selection
     let totalWeight = scored.map(\.weight).reduce(0, +)
     var threshold = Double.random(in: 0..<max(totalWeight, 0.0001))
     for item in scored {
@@ -106,42 +179,61 @@ enum SmartShuffleEngine {
         return Selection(song: item.song, reason: item.reason)
       }
     }
-    if let best = scored.max(by: { $0.weight < $1.weight }) {
-      return Selection(song: best.song, reason: best.reason)
+    if let fallback = scored.randomElement() {
+      return Selection(song: fallback.song, reason: fallback.reason)
     }
     return nil
   }
 
-  /// Build search queries for infinite Smart Roaming based on channel & taste profile.
+  /// Build rich, varied search queries + related-artist expansion so every roam batch feels fresh.
   static func generateRoamQueries(from profile: TasteProfileStore, channel: RoamChannel = .comprehensive) -> [String] {
     var queries: [String] = []
+    let topArtists = profile.summary.topArtists.map(\.name)
+    let topGenres = profile.summary.topGenres.map(\.name)
+    let topEra = profile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era
+
+    // Collect related artists for diversity
+    var relatedPool: [String] = []
+    for artist in topArtists.prefix(3) {
+      for (key, neighbors) in relatedArtistGraph {
+        if artist.localizedCaseInsensitiveContains(key) {
+          relatedPool.append(contentsOf: neighbors)
+        }
+      }
+    }
+    relatedPool.shuffle()
+
     switch channel {
     case .favoriteArtists:
-      queries = profile.summary.topArtists.prefix(3).map(\.name)
+      queries.append(contentsOf: topArtists.prefix(2))
+      queries.append(contentsOf: relatedPool.prefix(2))
     case .goldenEra:
-      if let topEra = profile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era {
-        let genre = profile.summary.topGenres.first?.name ?? "经典"
-        queries = ["\(topEra.rawValue) \(genre)", "\(topEra.rawValue) 经典老歌"]
-      }
+      let eraLabel = topEra?.rawValue ?? ["90年代", "00年代", "10年代"].randomElement()!
+      let genre = topGenres.first ?? "华语流行"
+      queries = ["\(eraLabel) \(genre)", "\(eraLabel) 经典金曲", "\(eraLabel) 粤语"]
+      if let rel = relatedPool.first { queries.append(rel) }
     case .freshExplore:
-      if let topGenre = profile.summary.topGenres.first?.name {
-        queries = ["\(topGenre) 宝藏", "\(topGenre) 精选"]
-      }
+      let freshPool = [
+        "宝藏单曲", "独立流行", "华语新歌", "治愈民谣", "氛围 R&B",
+        "都市轻音乐", "欧美热单", "粤语冷门好歌", "深夜循环"
+      ].shuffled()
+      if let g = topGenres.first { queries.append("\(g) 宝藏") }
+      queries.append(contentsOf: freshPool.prefix(3))
     case .comprehensive:
-      for artist in profile.summary.topArtists.prefix(2) {
-        queries.append(artist.name)
+      if let a1 = topArtists.randomElement() { queries.append(a1) }
+      if let rel = relatedPool.first { queries.append(rel) }
+      if let era = topEra, let g = topGenres.first {
+        queries.append("\(era.rawValue) \(g)")
+      } else if let g = topGenres.randomElement() {
+        queries.append("\(g) 经典")
       }
-      if let topEra = profile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era,
-         let topGenre = profile.summary.topGenres.first?.name {
-        queries.append("\(topEra.rawValue) \(topGenre)")
-      } else if let topGenre = profile.summary.topGenres.first?.name {
-        queries.append("\(topGenre) 经典")
-      }
+      queries.append(["华语金曲", "粤语经典", "口碑热歌", "氛围流行", "治愈情歌"].randomElement()!)
     }
+
     if queries.isEmpty {
-      queries = ["华语经典", "周杰伦", "陈奕迅", "粤语经典"]
+      queries = ["华语经典", "粤语金曲", "口碑热歌", "独立流行", "民谣精选", "欧美流行"].shuffled()
     }
-    return queries.shuffled()
+    return Array(NSOrderedSet(array: queries)) as? [String] ?? queries
   }
 
   private static func buildReason(
@@ -155,7 +247,7 @@ enum SmartShuffleEngine {
   ) -> String {
     if isExplore {
       let tag = song.genreTags.first ?? "音乐"
-      return era == .unknown ? "✦ 探索发现 · \(tag)" : "✦ 探索发现 · \(era.rawValue)\(tag)"
+      return era == .unknown ? "✦ 灵感探索 · \(tag)" : "✦ 灵感探索 · \(era.rawValue)\(tag)"
     }
     if artistScore >= 0.45, let primary = song.primaryArtists.first {
       return era == .unknown ? "✦ 偏爱歌手 \(primary)" : "✦ 偏爱歌手 \(primary) · \(era.rawValue)"

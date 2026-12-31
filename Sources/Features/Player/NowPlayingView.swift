@@ -3,6 +3,8 @@ import SwiftUI
 
 /// Full standalone Player tab with distinct immersive Playing vs Paused visual states.
 struct NowPlayingView: View {
+  let returnTitle: String
+  let onBack: () -> Void
   let onJumpToDiscover: () -> Void
 
   @EnvironmentObject private var player: AudioPlayerManager
@@ -40,16 +42,30 @@ struct NowPlayingView: View {
 
       if let s = song {
         VStack(spacing: 0) {
-          // Top Status Pill (Live animated EQ when playing, muted when paused) + Tools
+          // Top Bar: Subtle Return Capsule + Live Animated EQ Pill + Car Lyrics & Poster
           HStack(spacing: 8) {
-            HStack(spacing: 6) {
-              MiniEqualizerBars(isAnimating: playing)
-              Text(playing ? "正在播放 · \(s.platform.displayName)" : "已暂停 · \(s.platform.displayName)")
-                .font(.system(size: 11.5, weight: .bold))
+            Button(action: onBack) {
+              HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                  .font(.system(size: 12, weight: .bold))
+                Text(returnTitle)
+                  .font(.system(size: 12.5, weight: .semibold))
+              }
+              .padding(.horizontal, 10)
+              .padding(.vertical, 6)
+              .background(Color.white.opacity(0.14))
+              .foregroundStyle(.white.opacity(0.92))
+              .clipShape(Capsule())
             }
-            .padding(.horizontal, 10)
+
+            HStack(spacing: 5) {
+              MiniEqualizerBars(isAnimating: playing)
+              Text(playing ? "播放中" : "已暂停")
+                .font(.system(size: 11, weight: .bold))
+            }
+            .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(playing ? IMusicPalette.accent.opacity(0.28) : Color.white.opacity(0.11))
+            .background(playing ? IMusicPalette.accent.opacity(0.28) : Color.white.opacity(0.10))
             .foregroundStyle(playing ? Color(red: 1, green: 0.89, blue: 0.91) : .white.opacity(0.62))
             .clipShape(Capsule())
             .animation(.easeInOut(duration: 0.3), value: playing)
@@ -63,7 +79,7 @@ struct NowPlayingView: View {
               HStack(spacing: 4) {
                 Image(systemName: "car.fill")
                   .font(.system(size: 11))
-                Text(player.lockScreenLyricsEnabled ? "车载词" : "车载词")
+                Text("车载词")
                   .font(.system(size: 11, weight: .semibold))
               }
               .padding(.horizontal, 9)
@@ -89,7 +105,7 @@ struct NowPlayingView: View {
               .clipShape(Capsule())
             }
           }
-          .padding(.horizontal, 22)
+          .padding(.horizontal, 20)
           .padding(.top, 12)
 
           // Stage: Artwork or Isolated Lyrics
@@ -280,12 +296,20 @@ struct NowPlayingView: View {
             }
           }
           .padding(.horizontal, 24)
-          .padding(.bottom, 96)
+          .padding(.bottom, 26)
         }
       } else {
         emptyPlayerState
       }
     }
+    .simultaneousGesture(
+      DragGesture(minimumDistance: 24)
+        .onEnded { value in
+          if value.startLocation.x < 40 && value.translation.width > 72 && abs(value.translation.height) < 90 {
+            onBack()
+          }
+        }
+    )
     .sheet(isPresented: $showQueueSheet) {
       PlayQueueSheet()
     }
@@ -302,46 +326,70 @@ struct NowPlayingView: View {
   }
 
   private var emptyPlayerState: some View {
-    VStack(spacing: 18) {
-      Image(systemName: "snowflake")
-        .font(.system(size: 56, weight: .light))
-        .foregroundStyle(.white.opacity(0.85))
-      Text("还没有正在播放的歌曲")
-        .font(.title3.bold())
-        .foregroundStyle(.white)
-      Text("去「发现」逛逛各大榜单，或直接开启私人智能漫游")
-        .font(.subheadline)
-        .foregroundStyle(.white.opacity(0.68))
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 36)
-
-      HStack(spacing: 12) {
-        Button {
-          onJumpToDiscover()
-        } label: {
-          Text("逛排行榜")
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(Color.white.opacity(0.18))
-            .foregroundStyle(.white)
-            .clipShape(Capsule())
+    VStack {
+      HStack {
+        Button(action: onBack) {
+          HStack(spacing: 4) {
+            Image(systemName: "chevron.left")
+              .font(.system(size: 12, weight: .bold))
+            Text(returnTitle)
+              .font(.system(size: 12.5, weight: .semibold))
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+          .background(Color.white.opacity(0.14))
+          .foregroundStyle(.white.opacity(0.92))
+          .clipShape(Capsule())
         }
+        Spacer()
+      }
+      .padding(.horizontal, 20)
+      .padding(.top, 12)
 
-        Button {
-          Task { await player.startSmartRoaming() }
-        } label: {
-          Label("智能漫游", systemImage: "sparkles")
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(IMusicPalette.accent)
-            .foregroundStyle(.white)
-            .clipShape(Capsule())
+      Spacer()
+
+      VStack(spacing: 18) {
+        Image(systemName: "snowflake")
+          .font(.system(size: 56, weight: .light))
+          .foregroundStyle(.white.opacity(0.85))
+        Text("还没有正在播放的歌曲")
+          .font(.title3.bold())
+          .foregroundStyle(.white)
+        Text("去「发现」逛逛各大榜单，或直接开启私人智能漫游")
+          .font(.subheadline)
+          .foregroundStyle(.white.opacity(0.68))
+          .multilineTextAlignment(.center)
+          .padding(.horizontal, 36)
+
+        HStack(spacing: 12) {
+          Button {
+            onJumpToDiscover()
+          } label: {
+            Text("逛排行榜")
+              .font(.subheadline.weight(.semibold))
+              .padding(.horizontal, 18)
+              .padding(.vertical, 10)
+              .background(Color.white.opacity(0.18))
+              .foregroundStyle(.white)
+              .clipShape(Capsule())
+          }
+
+          Button {
+            Task { await player.startSmartRoaming() }
+          } label: {
+            Label("智能漫游", systemImage: "sparkles")
+              .font(.subheadline.weight(.semibold))
+              .padding(.horizontal, 18)
+              .padding(.vertical, 10)
+              .background(IMusicPalette.accent)
+              .foregroundStyle(.white)
+              .clipShape(Capsule())
+          }
         }
       }
+
+      Spacer()
     }
-    .padding(.bottom, 80)
   }
 
   private func artworkStage(song: Song, playing: Bool) -> some View {
@@ -569,6 +617,14 @@ private struct PlayQueueSheet: View {
               if player.currentSong?.id == song.id {
                 Image(systemName: "waveform")
                   .foregroundStyle(IMusicPalette.accent)
+              } else if player.preloadedSongID == song.id {
+                Text("下一首 · 已预缓存")
+                  .font(.system(size: 10, weight: .bold))
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 3)
+                  .background(Color.green.opacity(0.16))
+                  .foregroundStyle(.green)
+                  .clipShape(Capsule())
               }
             }
             .contentShape(Rectangle())

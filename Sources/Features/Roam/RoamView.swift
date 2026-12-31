@@ -144,7 +144,7 @@ struct RoamView: View {
                   isPlayingCurrent: player.currentSong?.id == song.id,
                   onPlay: {
                     player.playMode = .smartShuffle
-                    player.play(song: song, in: player.roamPreviewSongs, reason: "✦ \(selectedChannel.title)")
+                    player.play(song: song, in: player.roamPreviewSongs, reason: "✦ \(selectedChannel.title)", roaming: true)
                     onOpenPlayer()
                   },
                   onAddToPlaylist: {
