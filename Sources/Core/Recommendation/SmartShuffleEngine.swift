@@ -85,15 +85,22 @@ enum SmartShuffleEngine {
     return rank
   }
 
-  /// True hard-no-repeat weighted shuffle bag.
-  /// - `recentTrackKeys`: normalized keys of recently played tracks (excluded hard until bag exhausts).
-  /// - Enforces artist diversity (no consecutive identical artist when alternatives exist).
+  /// Real-time Session Intent (Soda Music style): captures what you're vibing with RIGHT NOW.
+  struct SessionIntent {
+    var skippedArtists: Set<String> = []
+    var skippedGenres: [String: Int] = [:]
+    var likedArtists: Set<String> = []
+    var likedGenres: [String: Int] = [:]
+  }
+
+  /// True hard-no-repeat weighted shuffle bag with Soda-style real-time Session Intent.
   static func pickNext(
     from rawCandidates: [Song],
     current: Song?,
     recentTrackKeys: [String],
     favoriteIDs: Set<String>,
-    profile: TasteProfileStore
+    profile: TasteProfileStore,
+    sessionIntent: SessionIntent = SessionIntent()
   ) -> Selection? {
     let uniquePool = deduplicate(rawCandidates)
     guard !uniquePool.isEmpty else { return nil }
@@ -144,19 +151,28 @@ enum SmartShuffleEngine {
       let historyScore = max(-0.5, min(1.0, profile.songAffinity(for: song.id) / 10.0))
       let favBonus = favoriteIDs.contains(song.id) ? 0.25 : 0.0
 
-      // Gentle linear preference (avoids extreme exp() dominance that caused repetitive draws)
-      let composite = 0.35 * artistScore
+      // Gentle linear preference + real-time Session Intent steering
+      var composite = 0.35 * artistScore
         + 0.25 * genreScore
         + 0.20 * eraScore
         + 0.20 * min(1.0, historyScore + favBonus)
 
+      // Immediate negative feedback if user quick-skipped same artist/vibe in this session
+      let isSessionSkippedArtist = !sessionIntent.skippedArtists.isDisjoint(with: Set(song.primaryArtists))
+      let skipGenreHits = song.genreTags.reduce(0) { $0 + (sessionIntent.skippedGenres[$1] ?? 0) }
+      let likeGenreHits = song.genreTags.reduce(0) { $0 + (sessionIntent.likedGenres[$1] ?? 0) }
+      let isSessionLikedArtist = !sessionIntent.likedArtists.isDisjoint(with: Set(song.primaryArtists))
+
+      if isSessionSkippedArtist { composite -= 0.80 }
+      if skipGenreHits > 0 { composite -= min(0.65, Double(skipGenreHits) * 0.28) }
+      if isSessionLikedArtist { composite += 0.35 }
+      if likeGenreHits > 0 { composite += min(0.45, Double(likeGenreHits) * 0.18) }
+
       let weight: Double
       if isPureExplore {
-        // Pure exploration: uniform weight except heavily skipped songs get downweighted
-        weight = historyScore < -0.25 ? 0.25 : 1.0
+        weight = (historyScore < -0.25 || isSessionSkippedArtist) ? 0.15 : 1.0
       } else {
-        // Smooth linear boost: preferred tracks ~1.5x-2.2x likely (never 10x monopolizing!)
-        weight = max(0.25, 1.0 + composite * 1.2)
+        weight = max(0.15, 1.0 + composite * 1.25)
       }
 
       let reason = buildReason(

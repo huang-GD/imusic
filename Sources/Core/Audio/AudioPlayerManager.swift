@@ -64,6 +64,7 @@ final class AudioPlayerManager: ObservableObject {
   private var preloadTask: Task<Void, Never>?
   private var isRoamingMode = false
   private var isRefillingRoamPool = false
+  private var sessionIntent = SmartShuffleEngine.SessionIntent()
 
   private var playHistoryStack: [Song] = []
   private var recentTrackKeys: [String] = []
@@ -257,7 +258,8 @@ final class AudioPlayerManager: ObservableObject {
       current: currentSong,
       recentTrackKeys: recentTrackKeys,
       favoriteIDs: libraryStore.favoriteIDs,
-      profile: tasteProfile
+      profile: tasteProfile,
+      sessionIntent: sessionIntent
     ) {
       play(song: pick.song, in: candidatePool, reason: pick.reason, roaming: isRoamingMode)
     }
@@ -291,41 +293,74 @@ final class AudioPlayerManager: ObservableObject {
     }
   }
 
-  /// Build a rich, cross-platform deduplicated 50+ track roaming pool using random pages + live charts.
+  /// Soda-Music-grade roaming pool built via collaborative filtering (simiSong + simiPlaylist + curated playlists).
   func refreshRoamCandidates(channel: RoamChannel) async {
     activeRoamChannel = channel
+    var seeds: [Song] = []
+    if let cur = currentSong { seeds.append(cur) }
+    seeds.append(contentsOf: libraryStore.favorites.shuffled().prefix(4))
+    seeds.append(contentsOf: libraryStore.recentHistory.prefix(4))
+
+    let topArtists = tasteProfile.summary.topArtists.map(\.name)
+    let topGenres = tasteProfile.summary.topGenres.map(\.name)
+    let topEra = tasteProfile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era
+
+    let sodaPool = await SodaRoamService.shared.buildRoamPool(
+      channel: channel,
+      seedSongs: SmartShuffleEngine.deduplicate(seeds),
+      topArtists: topArtists,
+      topGenres: topGenres,
+      topEra: topEra,
+      recentTrackKeys: Set(recentTrackKeys.suffix(35))
+    )
+
+    if !sodaPool.isEmpty {
+      roamPreviewSongs = sodaPool
+      return
+    }
+
+    // Fallback to keyword queries only if all collaborative filtering endpoints fail
     let queries = SmartShuffleEngine.generateRoamQueries(from: tasteProfile, channel: channel)
     var discovered: [Song] = []
-
-    // 1. Search 3 varied queries with randomized pages (1...3) so we don't repeat top-10 forever
-    for query in queries.prefix(3) {
-      let randomPage = Int.random(in: 1...3)
-      let results = await searchService.search(keyword: query, platform: nil, page: randomPage, limit: 14)
-      discovered.append(contentsOf: results)
+    for query in queries.prefix(2) {
+      let results = await searchService.search(keyword: query, platform: nil, page: Int.random(in: 1...3), limit: 14)
+      discovered.append(contentsOf: results.filter { SodaRoamService.isCleanOriginalTrack($0) })
     }
+    roamPreviewSongs = Array(SmartShuffleEngine.deduplicate(discovered).prefix(45))
+  }
 
-    // 2. Mix in a random live chart for fresh real-world songs
-    if let randomChart = MusicChart.featured.randomElement(),
-       let chartSongs = try? await MusicChartService.shared.fetchSongs(for: randomChart) {
-      discovered.append(contentsOf: chartSongs.shuffled().prefix(18))
+  /// Called when user likes a song: immediately feeds Soda-style positive session intent
+  /// and injects similar collaborative-filtering tracks into the live roaming pool.
+  func notifySongLiked(_ song: Song) {
+    let enriched = SongMetadataClassifier.enrich(song)
+    enriched.primaryArtists.forEach { sessionIntent.likedArtists.insert($0) }
+    enriched.genreTags.forEach { sessionIntent.likedGenres[$0, default: 0] += 2 }
+    if isRoamingMode {
+      expandSeedInBackground(enriched)
     }
+  }
 
-    // 3. Merge with favorites (except in pure Fresh Explore channel), deduplicate across all 4 platforms
-    var combined = (channel == .freshExplore) ? discovered : (discovered + libraryStore.favorites.shuffled().prefix(10))
-    combined = SmartShuffleEngine.deduplicate(combined)
-
-    // Prioritize songs not played recently
-    let recentSet = Set(recentTrackKeys.suffix(35))
-    let freshFirst = combined.filter { !recentSet.contains($0.normalizedTrackKey) }.shuffled()
-    let remainder = combined.filter { recentSet.contains($0.normalizedTrackKey) }.shuffled()
-    roamPreviewSongs = Array((freshFirst + remainder).prefix(55))
+  private func expandSeedInBackground(_ seed: Song) {
+    Task { [weak self] in
+      let similar = await SodaRoamService.shared.fetchSimilarTracks(for: seed, includePlaylistCF: true)
+      guard !similar.isEmpty else { return }
+      await MainActor.run { [weak self] in
+        guard let self = self else { return }
+        let existingKeys = Set(self.queue.map(\.normalizedTrackKey))
+        let fresh = similar.filter { !existingKeys.contains($0.normalizedTrackKey) }.prefix(10)
+        if !fresh.isEmpty {
+          self.queue = SmartShuffleEngine.deduplicate(Array(fresh) + self.queue)
+        }
+      }
+    }
   }
 
   func startSmartRoaming(channel: RoamChannel = .comprehensive) async {
     playMode = .smartShuffle
     activeRoamChannel = channel
     isRoamingMode = true
-    showBanner("正在按「\(channel.title)」生成不重复曲池...")
+    sessionIntent = SmartShuffleEngine.SessionIntent()
+    showBanner("正在按「\(channel.title)」匹配同味原唱曲池...")
 
     await refreshRoamCandidates(channel: channel)
     let mergedPool = roamPreviewSongs.isEmpty ? libraryStore.favorites : roamPreviewSongs
@@ -340,7 +375,8 @@ final class AudioPlayerManager: ObservableObject {
       current: currentSong,
       recentTrackKeys: recentTrackKeys,
       favoriteIDs: libraryStore.favoriteIDs,
-      profile: tasteProfile
+      profile: tasteProfile,
+      sessionIntent: sessionIntent
     ) {
       play(song: pick.song, in: mergedPool, reason: pick.reason, roaming: true)
     }
@@ -400,21 +436,25 @@ final class AudioPlayerManager: ObservableObject {
     guard isRoamingMode, !isRefillingRoamPool else { return }
     let recentSet = Set(recentTrackKeys.suffix(35))
     let unplayedCount = queue.filter { !recentSet.contains($0.normalizedTrackKey) }.count
-    guard unplayedCount < 6 else { return }
+    guard unplayedCount < 8 else { return }
 
     isRefillingRoamPool = true
     defer { isRefillingRoamPool = false }
 
-    let queries = SmartShuffleEngine.generateRoamQueries(from: tasteProfile, channel: activeRoamChannel)
-    var more: [Song] = []
-    for q in queries.prefix(2) {
-      let page = Int.random(in: 1...4)
-      let res = await searchService.search(keyword: q, platform: nil, page: page, limit: 12)
-      more.append(contentsOf: res)
-    }
+    var seeds: [Song] = []
+    if let cur = currentSong { seeds.append(cur) }
+    seeds.append(contentsOf: libraryStore.favorites.shuffled().prefix(2))
+
+    let more = await SodaRoamService.shared.buildRoamPool(
+      channel: activeRoamChannel,
+      seedSongs: seeds,
+      topArtists: tasteProfile.summary.topArtists.map(\.name),
+      topGenres: tasteProfile.summary.topGenres.map(\.name),
+      topEra: tasteProfile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era,
+      recentTrackKeys: recentSet
+    )
     if !more.isEmpty {
-      let merged = SmartShuffleEngine.deduplicate(queue + more)
-      self.queue = merged
+      self.queue = SmartShuffleEngine.deduplicate(queue + more)
     }
   }
 
@@ -426,7 +466,8 @@ final class AudioPlayerManager: ObservableObject {
             current: currentSong,
             recentTrackKeys: recentTrackKeys,
             favoriteIDs: libraryStore.favoriteIDs,
-            profile: tasteProfile
+            profile: tasteProfile,
+            sessionIntent: sessionIntent
           ) else { return }
 
     let nextSong = pick.song
@@ -696,11 +737,26 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   private func flushListeningSession(isRepeat: Bool) {
-    guard let song = currentSong, accumulatedListenSeconds >= 3 else { return }
+    guard let song = currentSong, accumulatedListenSeconds >= 2 else { return }
+    let effDur = max(progress.duration, song.duration, 1)
+    let ratio = accumulatedListenSeconds / effDur
+
+    // Soda-style real-time Session Intent steering
+    if !isRepeat && accumulatedListenSeconds <= 12 {
+      song.primaryArtists.forEach { sessionIntent.skippedArtists.insert($0) }
+      song.genreTags.forEach { sessionIntent.skippedGenres[$0, default: 0] += 1 }
+    } else if isRepeat || ratio >= 0.75 || accumulatedListenSeconds >= 120 {
+      song.primaryArtists.forEach { sessionIntent.likedArtists.insert($0) }
+      song.genreTags.forEach { sessionIntent.likedGenres[$0, default: 0] += 1 }
+      if isRoamingMode {
+        expandSeedInBackground(song)
+      }
+    }
+
     tasteProfile.recordListening(
       song: song,
       listenedSeconds: accumulatedListenSeconds,
-      duration: max(progress.duration, song.duration),
+      duration: effDur,
       isRepeatPlay: isRepeat
     )
     accumulatedListenSeconds = 0

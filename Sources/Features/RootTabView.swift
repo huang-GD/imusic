@@ -18,9 +18,8 @@ enum MainTab: Int, CaseIterable {
   }
 }
 
-/// 5-Tab Center-C architecture:
-/// Bottom 5-key bar is shown on Discover / Roam / Library / Settings,
-/// and smoothly hides away when entering the fullscreen immersive Player!
+/// 5-Tab Center-C architecture with 1:1 interactive edge-swipe Player dismissal
+/// using single-layer GPU compositing so artwork posters close with ZERO lag.
 struct RootTabView: View {
   let searchService: MusicSearchService
 
@@ -28,53 +27,88 @@ struct RootTabView: View {
   @EnvironmentObject private var updateChecker: AppUpdateChecker
   @State private var selectedTab: MainTab = .discover
   @State private var returnTab: MainTab = .discover
+  @State private var playerDragOffset: CGFloat = 0
 
   private var isPlayerOpen: Bool { selectedTab == .player }
 
   var body: some View {
-    ZStack(alignment: .bottom) {
-      ZStack {
-        SearchView(searchService: searchService, onOpenPlayer: { openPlayer(from: .discover) })
-          .opacity(selectedTab == .discover ? 1 : 0)
-          .allowsHitTesting(selectedTab == .discover)
+    GeometryReader { geo in
+      let screenW = max(geo.size.width, 320)
+      let revealFraction = isPlayerOpen ? min(1, max(0, playerDragOffset / screenW)) : 1.0
 
-        RoamView(onOpenPlayer: { openPlayer(from: .roam) })
-          .opacity(selectedTab == .roam ? 1 : 0)
-          .allowsHitTesting(selectedTab == .roam)
+      ZStack(alignment: .bottom) {
+        // Underlying 4 main tabs (visible immediately as player slides right)
+        ZStack {
+          SearchView(searchService: searchService, onOpenPlayer: { openPlayer(from: .discover) })
+            .opacity(activeBaseTab == .discover ? 1 : 0)
+            .allowsHitTesting(!isPlayerOpen && activeBaseTab == .discover)
 
+          RoamView(onOpenPlayer: { openPlayer(from: .roam) })
+            .opacity(activeBaseTab == .roam ? 1 : 0)
+            .allowsHitTesting(!isPlayerOpen && activeBaseTab == .roam)
+
+          LibraryView(onOpenPlayer: { openPlayer(from: .library) })
+            .opacity(activeBaseTab == .library ? 1 : 0)
+            .allowsHitTesting(!isPlayerOpen && activeBaseTab == .library)
+
+          SourcesView()
+            .opacity(activeBaseTab == .sources ? 1 : 0)
+            .allowsHitTesting(!isPlayerOpen && activeBaseTab == .sources)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        // Bottom 5-key navigation bar slides seamlessly back in sync with player dismissal
+        CustomFiveTabBar(
+          selectedTab: Binding(
+            get: { activeBaseTab },
+            set: { newTab in
+              returnTab = newTab
+              selectedTab = newTab
+            }
+          ),
+          hasUpdateBadge: updateChecker.hasUpdate,
+          onTapCenterPlayer: { openPlayer(from: activeBaseTab) }
+        )
+        .offset(y: (1.0 - revealFraction) * 115)
+        .opacity(revealFraction)
+        .allowsHitTesting(!isPlayerOpen)
+
+        // Fullscreen Player slides as ONE unified GPU layer — zero artwork shadow lag!
         NowPlayingView(
           returnTitle: returnTab.displayTitle,
+          isPresented: isPlayerOpen,
           onBack: { closePlayer() },
           onJumpToDiscover: {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-              returnTab = .discover
-              selectedTab = .discover
-            }
+            returnTab = .discover
+            closePlayer()
           }
         )
-        .opacity(isPlayerOpen ? 1 : 0)
+        .compositingGroup()
+        .frame(width: geo.size.width, height: geo.size.height)
+        .offset(x: isPlayerOpen ? max(0, playerDragOffset) : screenW)
         .allowsHitTesting(isPlayerOpen)
-
-        LibraryView(onOpenPlayer: { openPlayer(from: .library) })
-          .opacity(selectedTab == .library ? 1 : 0)
-          .allowsHitTesting(selectedTab == .library)
-
-        SourcesView()
-          .opacity(selectedTab == .sources ? 1 : 0)
-          .allowsHitTesting(selectedTab == .sources)
+        .simultaneousGesture(
+          DragGesture(minimumDistance: 12)
+            .onChanged { value in
+              guard isPlayerOpen, value.startLocation.x < 44 else { return }
+              if value.translation.width > 0 && abs(value.translation.width) > abs(value.translation.height) * 0.75 {
+                playerDragOffset = value.translation.width
+              }
+            }
+            .onEnded { value in
+              guard isPlayerOpen, playerDragOffset > 0 else { return }
+              let shouldClose = value.translation.width > 82 || value.predictedEndTranslation.width > 165
+              if shouldClose {
+                closePlayer()
+              } else {
+                withAnimation(.easeOut(duration: 0.20)) {
+                  playerDragOffset = 0
+                }
+              }
+            }
+        )
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-      // Hide the 5-key bottom tab bar cleanly whenever Player is active for full immersion
-      CustomFiveTabBar(
-        selectedTab: $selectedTab,
-        hasUpdateBadge: updateChecker.hasUpdate,
-        onTapCenterPlayer: { openPlayer(from: selectedTab == .player ? returnTab : selectedTab) }
-      )
-      .offset(y: isPlayerOpen ? 120 : 0)
-      .opacity(isPlayerOpen ? 0 : 1)
-      .allowsHitTesting(!isPlayerOpen)
-      .animation(.spring(response: 0.34, dampingFraction: 0.88), value: isPlayerOpen)
+      .frame(width: geo.size.width, height: geo.size.height)
     }
     .ignoresSafeArea(.keyboard, edges: .bottom)
     .overlay(alignment: .top) {
@@ -91,21 +125,27 @@ struct RootTabView: View {
           .transition(.move(edge: .top).combined(with: .opacity))
       }
     }
-    .animation(.spring(response: 0.3, dampingFraction: 0.85), value: player.statusBanner)
+    .animation(.easeOut(duration: 0.24), value: player.statusBanner)
+  }
+
+  private var activeBaseTab: MainTab {
+    selectedTab == .player ? returnTab : selectedTab
   }
 
   private func openPlayer(from tab: MainTab) {
     if tab != .player {
       returnTab = tab
     }
-    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+    playerDragOffset = 0
+    withAnimation(.easeOut(duration: 0.24)) {
       selectedTab = .player
     }
   }
 
   private func closePlayer() {
-    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+    withAnimation(.easeOut(duration: 0.22)) {
       selectedTab = returnTab
+      playerDragOffset = 0
     }
   }
 }
@@ -124,7 +164,6 @@ private struct CustomFiveTabBar: View {
       CenterDiscTabButton(
         song: player.currentSong,
         isPlaying: player.isPlaying,
-        isSelected: selectedTab == .player,
         action: onTapCenterPlayer
       )
       tabItem(.library, icon: "music.note.house.fill", title: "资料库")
@@ -175,7 +214,6 @@ private struct CustomFiveTabBar: View {
 private struct CenterDiscTabButton: View {
   let song: Song?
   let isPlaying: Bool
-  let isSelected: Bool
   let action: () -> Void
 
   @State private var spinAngle: Double = 0

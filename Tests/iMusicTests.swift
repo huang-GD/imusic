@@ -89,5 +89,9 @@ final class iMusicTests: XCTestCase {
     let dupQQ = Song(platform: .tx, songmid: "tx_99", name: "晴天 (Live)", artist: "周杰伦")
     let deduped = SmartShuffleEngine.deduplicate([favSong, dupQQ])
     XCTAssertEqual(deduped.count, 1)
+
+    let djNoise = Song(platform: .wy, songmid: "999", name: "晴天 (DJ加速版 0.8x)", artist: "未知")
+    XCTAssertFalse(SodaRoamService.isCleanOriginalTrack(djNoise))
+    XCTAssertTrue(SodaRoamService.isCleanOriginalTrack(favSong))
   }
 }

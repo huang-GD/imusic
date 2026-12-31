@@ -4,6 +4,7 @@ import SwiftUI
 /// Full standalone Player tab with distinct immersive Playing vs Paused visual states.
 struct NowPlayingView: View {
   let returnTitle: String
+  let isPresented: Bool
   let onBack: () -> Void
   let onJumpToDiscover: () -> Void
 
@@ -29,11 +30,11 @@ struct NowPlayingView: View {
         .ignoresSafeArea()
 
       IMusicPalette.ambientBackground(for: song?.name ?? "iMusic")
-        .opacity(playing ? (auraPulse ? 1.0 : 0.85) : 0.36)
+        .opacity((playing && isPresented) ? (auraPulse ? 1.0 : 0.85) : 0.36)
         .saturation(playing ? 1.15 : 0.35)
-        .scaleEffect(playing ? (auraPulse ? 1.06 : 1.0) : 0.96)
+        .scaleEffect((playing && isPresented) ? (auraPulse ? 1.05 : 1.0) : 0.98)
         .ignoresSafeArea()
-        .animation(.easeInOut(duration: 0.55), value: playing)
+        .animation(.easeInOut(duration: 0.45), value: playing)
         .onAppear {
           withAnimation(.easeInOut(duration: 4.5).repeatForever(autoreverses: true)) {
             auraPulse = true
@@ -139,7 +140,10 @@ struct NowPlayingView: View {
               HStack(spacing: 14) {
                 Button {
                   let liked = libraryStore.toggleFavorite(s)
-                  if liked { tasteProfile.recordPositiveSignal(song: s, weightSeconds: 240) }
+                  if liked {
+                    tasteProfile.recordPositiveSignal(song: s, weightSeconds: 240)
+                    player.notifySongLiked(s)
+                  }
                 } label: {
                   Image(systemName: libraryStore.isFavorite(s) ? "heart.fill" : "heart")
                     .font(.system(size: 20))
@@ -302,14 +306,6 @@ struct NowPlayingView: View {
         emptyPlayerState
       }
     }
-    .simultaneousGesture(
-      DragGesture(minimumDistance: 24)
-        .onEnded { value in
-          if value.startLocation.x < 40 && value.translation.width > 72 && abs(value.translation.height) < 90 {
-            onBack()
-          }
-        }
-    )
     .sheet(isPresented: $showQueueSheet) {
       PlayQueueSheet()
     }
@@ -405,9 +401,9 @@ struct NowPlayingView: View {
         .brightness(playing ? 0 : -0.14)
         .saturation(playing ? 1.04 : 0.72)
         .shadow(
-          color: playing ? IMusicPalette.accent.opacity(0.36) : .black.opacity(0.35),
-          radius: playing ? 30 : 12,
-          y: playing ? 16 : 6
+          color: playing ? IMusicPalette.accent.opacity(0.32) : .black.opacity(0.30),
+          radius: playing ? 22 : 10,
+          y: playing ? 12 : 5
         )
 
         // Subtle frosted resume overlay when paused
