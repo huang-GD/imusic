@@ -38,31 +38,12 @@ struct ArtworkView: View {
   var cornerRadius: CGFloat = 10
 
   var body: some View {
-    Group {
-      if let str = urlString, let url = URL(string: str) {
-        AsyncImage(url: url) { phase in
-          switch phase {
-          case .success(let image):
-            image.resizable().scaledToFill()
-          default:
-            placeholder
-          }
-        }
-      } else {
-        placeholder
-      }
-    }
-    .frame(width: size, height: size)
-    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-  }
-
-  private var placeholder: some View {
-    ZStack {
-      IMusicPalette.gradient(for: title)
-      Text(String(title.prefix(1)))
-        .font(.system(size: max(14, size * 0.36), weight: .bold, design: .rounded))
-        .foregroundStyle(.white.opacity(0.92))
-    }
+    CachedArtworkView(
+      urlString: urlString,
+      title: title,
+      size: size,
+      cornerRadius: cornerRadius
+    )
   }
 }
 

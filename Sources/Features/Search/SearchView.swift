@@ -1,7 +1,9 @@
 import SwiftUI
 
+/// Discover tab combining 4-platform search and live Top Charts.
 struct SearchView: View {
   let searchService: MusicSearchService
+  let onOpenPlayer: () -> Void
 
   @EnvironmentObject private var player: AudioPlayerManager
   @EnvironmentObject private var sourceManager: LXSourceManager
@@ -14,7 +16,15 @@ struct SearchView: View {
   @State private var hasSearched = false
   @State private var songForPlaylist: Song?
 
-  private let suggestedKeywords = ["周杰伦", "陈奕迅", "Beyond", "林俊杰", "邓紫棋", "毛不易", "粤语经典"]
+  private let chartColumns = [
+    GridItem(.flexible(), spacing: 12),
+    GridItem(.flexible(), spacing: 12)
+  ]
+
+  private var filteredCharts: [MusicChart] {
+    guard let p = selectedPlatform else { return MusicChart.featured }
+    return MusicChart.featured.filter { $0.platform == p }
+  }
 
   var body: some View {
     NavigationStack {
@@ -45,7 +55,7 @@ struct SearchView: View {
           .background(Color(.secondarySystemBackground))
           .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-          // Platform Pills
+          // Platform Filter Pills (drives both Search and Charts)
           ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
               platformPill(title: "全部平台", platform: nil)
@@ -62,7 +72,7 @@ struct SearchView: View {
               VStack(alignment: .leading, spacing: 2) {
                 Text("尚未启用落雪音源")
                   .font(.subheadline.weight(.semibold))
-                Text("可先搜索歌曲，播放或下载前请在底部「音源」页导入 .js 脚本。")
+                Text("可先浏览各大榜单或搜索，播放前请在「音源」页导入 .js 脚本。")
                   .font(.caption)
                   .foregroundStyle(.secondary)
               }
@@ -83,47 +93,15 @@ struct SearchView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 48)
           } else if hasSearched {
-            if results.isEmpty {
-              ContentUnavailableView(
-                "未找到相关歌曲",
-                systemImage: "music.note.list",
-                description: Text("换个关键词或切换其他音乐平台试试")
-              )
-              .padding(.top, 36)
-            } else {
-              HStack {
-                Text("搜索结果")
-                  .font(.headline)
-                Spacer()
-                Text("\(results.count) 首")
-                  .font(.footnote)
-                  .foregroundStyle(.secondary)
-              }
-
-              LazyVStack(spacing: 2) {
-                ForEach(results) { song in
-                  SongRowView(
-                    song: song,
-                    isPlayingCurrent: player.currentSong?.id == song.id,
-                    onPlay: {
-                      player.play(song: song, in: results)
-                    },
-                    onAddToPlaylist: {
-                      songForPlaylist = song
-                    }
-                  )
-                  Divider().padding(.leading, 60)
-                }
-              }
-            }
+            searchResultsSection
           } else {
-            emptyDiscoverySection
+            chartsDiscoverySection
           }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 120)
+        .padding(.bottom, 108)
       }
-      .navigationTitle("搜索")
+      .navigationTitle("发现")
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
           HStack(spacing: 5) {
@@ -146,45 +124,139 @@ struct SearchView: View {
     }
   }
 
-  private var emptyDiscoverySection: some View {
-    VStack(alignment: .leading, spacing: 18) {
+  @ViewBuilder
+  private var searchResultsSection: some View {
+    if results.isEmpty {
+      ContentUnavailableView(
+        "未找到相关歌曲",
+        systemImage: "music.note.list",
+        description: Text("换个关键词或切换其他音乐平台试试")
+      )
+      .padding(.top, 36)
+    } else {
+      HStack {
+        Text("搜索结果")
+          .font(.headline)
+        Spacer()
+        Text("\(results.count) 首")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+
+      LazyVStack(spacing: 2) {
+        ForEach(results) { song in
+          SongRowView(
+            song: song,
+            isPlayingCurrent: player.currentSong?.id == song.id,
+            onPlay: {
+              player.play(song: song, in: results)
+              onOpenPlayer()
+            },
+            onAddToPlaylist: {
+              songForPlaylist = song
+            }
+          )
+          Divider().padding(.leading, 60)
+        }
+      }
+    }
+  }
+
+  private var chartsDiscoverySection: some View {
+    VStack(alignment: .leading, spacing: 16) {
       if !libraryStore.searchHistory.isEmpty {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
           HStack {
             Text("最近搜索")
-              .font(.headline)
+              .font(.subheadline.weight(.bold))
+              .foregroundStyle(.secondary)
             Spacer()
             Button("清空") {
               libraryStore.clearSearchHistory()
             }
-            .font(.footnote)
+            .font(.caption)
             .foregroundStyle(IMusicPalette.accent)
           }
 
-          FlowChipGrid(items: libraryStore.searchHistory) { item in
-            query = item
-            performSearch()
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+              ForEach(libraryStore.searchHistory, id: \.self) { item in
+                Button {
+                  query = item
+                  performSearch()
+                } label: {
+                  Text(item)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemBackground))
+                    .foregroundStyle(.primary)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+              }
+            }
           }
         }
       }
 
-      VStack(alignment: .leading, spacing: 10) {
-        Text("快速试搜")
-          .font(.headline)
-        FlowChipGrid(items: suggestedKeywords) { item in
-          query = item
-          performSearch()
+      HStack {
+        Text("各大平台排行榜")
+          .font(.title3.bold())
+        Spacer()
+        Text("\(filteredCharts.count) 个榜单")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+
+      LazyVGrid(columns: chartColumns, spacing: 12) {
+        ForEach(filteredCharts) { chart in
+          NavigationLink {
+            ChartDetailView(chart: chart, onOpenPlayer: onOpenPlayer)
+          } label: {
+            VStack(alignment: .leading, spacing: 8) {
+              HStack {
+                Text(chart.platform.displayName)
+                  .font(.system(size: 10, weight: .bold))
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 3)
+                  .background(.white.opacity(0.22))
+                  .foregroundStyle(.white)
+                  .clipShape(Capsule())
+                Spacer()
+                Image(systemName: "chart.line.uptrend.xyaxis")
+                  .font(.caption)
+                  .foregroundStyle(.white.opacity(0.85))
+              }
+
+              Spacer(minLength: 10)
+
+              Text(chart.name)
+                .font(.system(size: 16.5, weight: .heavy))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+              Text(chart.subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(1)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
+            .background(IMusicPalette.gradient(for: chart.gradientSeed))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+          }
+          .buttonStyle(.plain)
         }
       }
     }
-    .padding(.top, 8)
   }
 
   private func platformPill(title: String, platform: MusicPlatform?) -> some View {
     let isSelected = selectedPlatform == platform
     return Button {
       selectedPlatform = platform
-      if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      if hasSearched && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         performSearch()
       }
     } label: {
@@ -213,28 +285,139 @@ struct SearchView: View {
   }
 }
 
-private struct FlowChipGrid: View {
-  let items: [String]
-  let onTap: (String) -> Void
+struct ChartDetailView: View {
+  let chart: MusicChart
+  let onOpenPlayer: () -> Void
+
+  @EnvironmentObject private var player: AudioPlayerManager
+
+  @State private var songs: [Song] = []
+  @State private var isLoading = true
+  @State private var errorMsg: String?
+  @State private var songForPlaylist: Song?
 
   var body: some View {
-    LazyVGrid(columns: [GridItem(.adaptive(minimum: 82), spacing: 8)], alignment: .leading, spacing: 8) {
-      ForEach(items, id: \.self) { item in
-        Button {
-          onTap(item)
-        } label: {
-          Text(item)
-            .font(.subheadline)
-            .lineLimit(1)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity)
-            .background(Color(.secondarySystemBackground))
-            .foregroundStyle(.primary)
+    ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        // Header Banner
+        VStack(alignment: .leading, spacing: 8) {
+          Text("\(chart.platform.displayName) · 实时热门榜单")
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(.white.opacity(0.22))
+            .foregroundStyle(.white)
             .clipShape(Capsule())
+
+          Text(chart.name)
+            .font(.title.bold())
+            .foregroundStyle(.white)
+
+          HStack {
+            Text(songs.isEmpty ? chart.subtitle : "共 \(songs.count) 首热门曲目")
+              .font(.caption)
+              .foregroundStyle(.white.opacity(0.88))
+            Spacer()
+            if !songs.isEmpty {
+              Button {
+                player.playMode = .smartShuffle
+                if let first = songs.first {
+                  player.play(song: first, in: songs, reason: "✦ \(chart.name)")
+                  onOpenPlayer()
+                }
+              } label: {
+                Label("随机畅听", systemImage: "shuffle")
+                  .font(.caption.weight(.bold))
+                  .padding(.horizontal, 13)
+                  .padding(.vertical, 7)
+                  .background(.white)
+                  .foregroundStyle(IMusicPalette.accent)
+                  .clipShape(Capsule())
+              }
+              .buttonStyle(.plain)
+            }
+          }
         }
-        .buttonStyle(.plain)
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(IMusicPalette.gradient(for: chart.gradientSeed))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+        if isLoading {
+          VStack(spacing: 10) {
+            ProgressView()
+            Text("正在加载榜单歌曲...")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity)
+          .padding(.top, 44)
+        } else if let err = errorMsg {
+          ContentUnavailableView(
+            "榜单加载失败",
+            systemImage: "wifi.exclamationmark",
+            description: Text(err)
+          )
+          .padding(.top, 24)
+        } else if songs.isEmpty {
+          ContentUnavailableView("暂无榜单数据", systemImage: "music.note.list")
+            .padding(.top, 24)
+        } else {
+          LazyVStack(spacing: 2) {
+            ForEach(Array(songs.enumerated()), id: \.element.id) { idx, song in
+              HStack(spacing: 8) {
+                Text("\(idx + 1)")
+                  .font(.system(size: 14, weight: .heavy, design: .rounded))
+                  .foregroundStyle(rankColor(for: idx))
+                  .frame(width: 26, alignment: .center)
+
+                SongRowView(
+                  song: song,
+                  isPlayingCurrent: player.currentSong?.id == song.id,
+                  onPlay: {
+                    player.play(song: song, in: songs, reason: "✦ \(chart.name) Top \(idx + 1)")
+                    onOpenPlayer()
+                  },
+                  onAddToPlaylist: {
+                    songForPlaylist = song
+                  }
+                )
+              }
+              Divider().padding(.leading, 86)
+            }
+          }
+        }
       }
+      .padding(.horizontal, 16)
+      .padding(.bottom, 108)
     }
+    .navigationTitle(chart.name)
+    .navigationBarTitleDisplayMode(.inline)
+    .task {
+      await loadChart()
+    }
+    .sheet(item: $songForPlaylist) { song in
+      AddToPlaylistSheet(song: song)
+    }
+  }
+
+  private func rankColor(for index: Int) -> Color {
+    switch index {
+    case 0: return Color(red: 0.96, green: 0.62, blue: 0.04)
+    case 1: return Color(red: 0.61, green: 0.64, blue: 0.69)
+    case 2: return Color(red: 0.85, green: 0.47, blue: 0.02)
+    default: return .secondary
+    }
+  }
+
+  private func loadChart() async {
+    isLoading = true
+    errorMsg = nil
+    do {
+      songs = try await MusicChartService.shared.fetchSongs(for: chart)
+    } catch {
+      errorMsg = error.localizedDescription
+    }
+    isLoading = false
   }
 }

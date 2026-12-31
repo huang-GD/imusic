@@ -1,5 +1,32 @@
 import Foundation
 
+enum RoamChannel: String, CaseIterable, Identifiable, Sendable {
+  case comprehensive
+  case favoriteArtists
+  case goldenEra
+  case freshExplore
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .comprehensive: return "✦ 综合品味漫游"
+    case .favoriteArtists: return "偏爱歌手专场"
+    case .goldenEra: return "黄金年代怀旧"
+    case .freshExplore: return "灵感新歌探索"
+    }
+  }
+
+  var subtitle: String {
+    switch self {
+    case .comprehensive: return "歌手 + 风格 + 年代 综合加权"
+    case .favoriteArtists: return "围绕你听得最久的歌手联播"
+    case .goldenEra: return "重温你最偏爱年代的经典曲目"
+    case .freshExplore: return "同风格高匹配未听好歌发现"
+    }
+  }
+}
+
 /// Taste-aware smart shuffle algorithm combining artist, genre, era, completion history,
 /// cooldown diversity, and 20% exploration.
 @MainActor
@@ -85,17 +112,31 @@ enum SmartShuffleEngine {
     return nil
   }
 
-  /// Build search queries for infinite Smart Roaming when queue runs low or user triggers roaming.
-  static func generateRoamQueries(from profile: TasteProfileStore) -> [String] {
+  /// Build search queries for infinite Smart Roaming based on channel & taste profile.
+  static func generateRoamQueries(from profile: TasteProfileStore, channel: RoamChannel = .comprehensive) -> [String] {
     var queries: [String] = []
-    for artist in profile.summary.topArtists.prefix(3) {
-      queries.append(artist.name)
-    }
-    if let topEra = profile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era,
-       let topGenre = profile.summary.topGenres.first?.name {
-      queries.append("\(topEra.rawValue) \(topGenre)")
-    } else if let topGenre = profile.summary.topGenres.first?.name {
-      queries.append("\(topGenre) 经典")
+    switch channel {
+    case .favoriteArtists:
+      queries = profile.summary.topArtists.prefix(3).map(\.name)
+    case .goldenEra:
+      if let topEra = profile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era {
+        let genre = profile.summary.topGenres.first?.name ?? "经典"
+        queries = ["\(topEra.rawValue) \(genre)", "\(topEra.rawValue) 经典老歌"]
+      }
+    case .freshExplore:
+      if let topGenre = profile.summary.topGenres.first?.name {
+        queries = ["\(topGenre) 宝藏", "\(topGenre) 精选"]
+      }
+    case .comprehensive:
+      for artist in profile.summary.topArtists.prefix(2) {
+        queries.append(artist.name)
+      }
+      if let topEra = profile.summary.eraDistribution.max(by: { $0.ratio < $1.ratio })?.era,
+         let topGenre = profile.summary.topGenres.first?.name {
+        queries.append("\(topEra.rawValue) \(topGenre)")
+      } else if let topGenre = profile.summary.topGenres.first?.name {
+        queries.append("\(topGenre) 经典")
+      }
     }
     if queries.isEmpty {
       queries = ["华语经典", "周杰伦", "陈奕迅", "粤语经典"]

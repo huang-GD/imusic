@@ -50,6 +50,13 @@ final class LibraryStore: ObservableObject {
     save()
   }
 
+  func importPlaylist(name: String, songs: [Song]) {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let finalName = trimmed.isEmpty ? "导入歌单" : trimmed
+    playlists.insert(UserPlaylist(name: finalName, songs: songs), at: 0)
+    save()
+  }
+
   func renamePlaylist(_ playlist: UserPlaylist, to newName: String) {
     let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }

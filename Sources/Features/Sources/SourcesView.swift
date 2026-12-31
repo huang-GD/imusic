@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct SourcesView: View {
   @EnvironmentObject private var sourceManager: LXSourceManager
+  @EnvironmentObject private var player: AudioPlayerManager
 
   @State private var showURLImport = false
   @State private var showPasteImport = false
@@ -34,6 +35,44 @@ struct SourcesView: View {
             }
           }
 
+          // Audio Enhancement Toggles
+          VStack(alignment: .leading, spacing: 8) {
+            Text("听歌增强体验")
+              .font(.headline)
+
+            VStack(spacing: 0) {
+              Toggle(isOn: $player.lockScreenLyricsEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text("锁屏 / 蓝牙车机实时歌词")
+                    .font(.subheadline.weight(.semibold))
+                  Text("同步当前歌词至系统媒体栏，车载屏与手表直接可见")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+              }
+              .tint(IMusicPalette.accent)
+              .padding(.horizontal, 14)
+              .padding(.vertical, 10)
+
+              Divider().padding(.leading, 14)
+
+              Toggle(isOn: $player.audioFadeEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text("切歌与暂停平滑淡入淡出")
+                    .font(.subheadline.weight(.semibold))
+                  Text("0.35 秒柔和音量过渡，彻底消除生硬断音")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+              }
+              .tint(IMusicPalette.accent)
+              .padding(.horizontal, 14)
+              .padding(.vertical, 10)
+            }
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+          }
+
           // Preferred Quality Selector
           VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -58,7 +97,6 @@ struct SourcesView: View {
                     .background(selected ? Color(.systemBackground) : Color.clear)
                     .foregroundStyle(selected ? IMusicPalette.accent : .secondary)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .shadow(color: selected ? .black.opacity(0.08) : .clear, radius: 4, y: 1)
                 }
                 .buttonStyle(.plain)
               }
@@ -92,7 +130,7 @@ struct SourcesView: View {
                   .multilineTextAlignment(.center)
               }
               .frame(maxWidth: .infinity)
-              .padding(.vertical, 26)
+              .padding(.vertical, 24)
               .background(Color(.secondarySystemBackground))
               .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             } else {
@@ -142,10 +180,10 @@ struct SourcesView: View {
             }
           }
 
-          // Sandbox Debug Console
+          // Sandbox Debug Console — Latest on TOP!
           VStack(alignment: .leading, spacing: 8) {
             HStack {
-              Text("音源沙箱运行日志")
+              Text("音源沙箱运行日志（最新在上）")
                 .font(.headline)
               Spacer()
               Button(copiedLogsToast ? "已复制" : "复制") {
@@ -166,13 +204,13 @@ struct SourcesView: View {
               .foregroundStyle(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
               if sourceManager.logs.isEmpty {
                 Text("暂无日志，导入或播放歌曲后将在此实时输出沙箱状态。")
                   .font(.system(size: 11, design: .monospaced))
                   .foregroundStyle(.gray)
               } else {
-                ForEach(sourceManager.logs.suffix(18)) { entry in
+                ForEach(Array(sourceManager.logs.suffix(30).reversed())) { entry in
                   Text("[\(entry.formattedTime)] [\(entry.level.rawValue)] \(entry.message)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(logColor(for: entry.level))
@@ -186,7 +224,7 @@ struct SourcesView: View {
           }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 120)
+        .padding(.bottom, 108)
       }
       .navigationTitle("音源")
       .overlay {

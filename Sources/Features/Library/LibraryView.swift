@@ -1,39 +1,67 @@
 import SwiftUI
 
+/// Unified Library & Offline hub with 30-day listening heatmap and external playlist import.
 struct LibraryView: View {
+  let onOpenPlayer: () -> Void
+
   @EnvironmentObject private var libraryStore: LibraryStore
+  @EnvironmentObject private var downloadManager: DownloadManager
   @EnvironmentObject private var player: AudioPlayerManager
   @EnvironmentObject private var tasteProfile: TasteProfileStore
 
   @State private var showCreatePlaylist = false
   @State private var newPlaylistName = ""
   @State private var showTasteDetail = false
+  @State private var showExternalImport = false
 
   private let gridColumns = [
     GridItem(.flexible(), spacing: 14),
     GridItem(.flexible(), spacing: 14)
   ]
 
+  private let heatmapColumns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 15)
+
   var body: some View {
     NavigationStack {
       ScrollView {
-        VStack(alignment: .leading, spacing: 18) {
-          tasteProfileCard
+        VStack(alignment: .leading, spacing: 16) {
+          tasteHeatmapCard
 
-          // Quick Menu
+          // Unified Quick Menu (Favorites + Offline Downloads + Recent)
           VStack(spacing: 0) {
             NavigationLink {
               SongCollectionDetailView(
                 title: "我喜欢的音乐",
                 songs: libraryStore.favorites,
-                playlist: nil
+                playlist: nil,
+                onOpenPlayer: onOpenPlayer
               )
             } label: {
               quickRow(
                 icon: "heart.fill",
                 colors: [Color(red: 1.0, green: 0.30, blue: 0.42), IMusicPalette.accent],
                 title: "我喜欢的音乐",
-                count: libraryStore.favorites.count
+                subtitle: nil,
+                count: "\(libraryStore.favorites.count)"
+              )
+            }
+            .buttonStyle(.plain)
+
+            Divider().padding(.leading, 56)
+
+            NavigationLink {
+              DownloadsView(onOpenPlayer: onOpenPlayer)
+            } label: {
+              let activeCount = downloadManager.downloadingSongs.count
+              let sub: String = activeCount > 0
+                ? "\(downloadManager.formattedTotalSize) · \(activeCount) 首正在下载"
+                : "\(downloadManager.formattedTotalSize) · 离线无损优先播"
+              quickRow(
+                icon: "arrow.down.circle.fill",
+                colors: [.green, Color(red: 0.02, green: 0.59, blue: 0.41)],
+                title: "已下载 · 离线音乐",
+                subtitle: sub,
+                count: "\(downloadManager.tracks.count)"
               )
             }
             .buttonStyle(.plain)
@@ -44,14 +72,16 @@ struct LibraryView: View {
               SongCollectionDetailView(
                 title: "最近播放",
                 songs: libraryStore.recentHistory,
-                playlist: nil
+                playlist: nil,
+                onOpenPlayer: onOpenPlayer
               )
             } label: {
               quickRow(
                 icon: "clock.fill",
                 colors: [.cyan, .blue],
                 title: "最近播放",
-                count: libraryStore.recentHistory.count
+                subtitle: nil,
+                count: "\(libraryStore.recentHistory.count)"
               )
             }
             .buttonStyle(.plain)
@@ -59,17 +89,23 @@ struct LibraryView: View {
           .background(Color(.secondarySystemBackground))
           .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-          // Playlists Section
+          // Playlists Header with External Import
           HStack {
-            Text("自建歌单")
+            Text("自建与导入歌单")
               .font(.title3.bold())
             Spacer()
-            Button("新建") {
-              newPlaylistName = ""
-              showCreatePlaylist = true
+            Button {
+              showExternalImport = true
+            } label: {
+              Label("导入外部歌单", systemImage: "square.and.arrow.down")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(IMusicPalette.accent.opacity(0.12))
+                .foregroundStyle(IMusicPalette.accent)
+                .clipShape(Capsule())
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(IMusicPalette.accent)
+            .buttonStyle(.plain)
           }
 
           if libraryStore.playlists.isEmpty {
@@ -79,22 +115,25 @@ struct LibraryView: View {
                 .foregroundStyle(.secondary)
               Text("还没有自建歌单")
                 .font(.subheadline.weight(.medium))
-              Text("点击右上角 + 创建歌单，收集你的心头好")
+              Text("点击右上角 + 新建，或直接粘贴网易云 / QQ 歌单链接一键搬家")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
+            .padding(.vertical, 28)
+            .padding(.horizontal, 16)
             .background(Color(.secondarySystemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
           } else {
-            LazyVGrid(columns: gridColumns, spacing: 16) {
+            LazyVGrid(columns: gridColumns, spacing: 14) {
               ForEach(libraryStore.playlists) { playlist in
                 NavigationLink {
                   SongCollectionDetailView(
                     title: playlist.name,
                     songs: playlist.songs,
-                    playlist: playlist
+                    playlist: playlist,
+                    onOpenPlayer: onOpenPlayer
                   )
                 } label: {
                   VStack(alignment: .leading, spacing: 6) {
@@ -123,14 +162,23 @@ struct LibraryView: View {
           }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 120)
+        .padding(.bottom, 108)
       }
       .navigationTitle("资料库")
       .toolbar {
         ToolbarItem(placement: .topBarTrailing) {
-          Button {
-            newPlaylistName = ""
-            showCreatePlaylist = true
+          Menu {
+            Button {
+              newPlaylistName = ""
+              showCreatePlaylist = true
+            } label: {
+              Label("新建本地歌单", systemImage: "plus.rectangle.on.folder")
+            }
+            Button {
+              showExternalImport = true
+            } label: {
+              Label("导入网易云 / QQ 歌单", systemImage: "link.badge.plus")
+            }
           } label: {
             Image(systemName: "plus.circle.fill")
               .font(.title3)
@@ -146,90 +194,72 @@ struct LibraryView: View {
         }
       }
       .sheet(isPresented: $showTasteDetail) {
-        TasteProfileDetailSheet()
+        TasteProfileDetailSheet(onOpenPlayer: onOpenPlayer)
+      }
+      .sheet(isPresented: $showExternalImport) {
+        ExternalPlaylistImportSheet()
       }
     }
   }
 
-  private var tasteProfileCard: some View {
+  private var tasteHeatmapCard: some View {
     let summary = tasteProfile.summary
-    return VStack(alignment: .leading, spacing: 12) {
+    return VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .center) {
-        VStack(alignment: .leading, spacing: 3) {
-          Text("✦ 我的听歌品味画像")
+        VStack(alignment: .leading, spacing: 2) {
+          Text("✦ 我的听歌品味 & 30天热力图")
             .font(.caption.weight(.bold))
             .foregroundStyle(IMusicPalette.accent)
+
           if summary.isEmpty {
-            Text("开始听歌后，纯本地自动总结你的偏好")
-              .font(.caption)
+            Text("开始听歌后，纯本地自动归纳你的听歌画像")
+              .font(.caption2)
               .foregroundStyle(.secondary)
           } else {
             let hours = summary.totalListeningMinutes / 60.0
             let timeText = hours >= 1
               ? String(format: "%.1f 小时", hours)
               : String(format: "%.0f 分钟", max(1, summary.totalListeningMinutes))
-            Text("累计有效收听 \(timeText) · 纯本地计算")
-              .font(.caption)
+            let clockPart = summary.peakHourLabel.isEmpty ? "" : " (\(summary.peakHourLabel))"
+            Text("\(summary.listeningPersona)\(clockPart) · 累计 \(timeText)")
+              .font(.caption2)
               .foregroundStyle(.secondary)
           }
         }
         Spacer()
-        Button {
-          Task { await player.startSmartRoaming() }
-        } label: {
-          Label("智能漫游", systemImage: "sparkles")
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(IMusicPalette.accent)
-            .foregroundStyle(.white)
-            .clipShape(Capsule())
+        if let topEra = summary.eraDistribution.max(by: { $0.ratio < $1.ratio }) {
+          Text("\(topEra.era.rawValue) \(Int(round(topEra.ratio * 100)))%")
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(IMusicPalette.accent)
         }
-        .buttonStyle(.plain)
+      }
+
+      // 30-Day Heatmap (15 x 2)
+      if !summary.last30DaysHeatmap.isEmpty {
+        LazyVGrid(columns: heatmapColumns, spacing: 4) {
+          ForEach(summary.last30DaysHeatmap) { cell in
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+              .fill(heatmapColor(level: cell.level))
+              .aspectRatio(1, contentMode: .fit)
+          }
+        }
       }
 
       if !summary.isEmpty {
         HStack(spacing: 8) {
           if !summary.topArtists.isEmpty {
             let names = summary.topArtists.prefix(2).map(\.name).joined(separator: " · ")
-            tasteTag(label: "偏爱歌手", value: names)
+            tasteTag(label: "歌手", value: names)
           }
           if !summary.topGenres.isEmpty {
             let genres = summary.topGenres.prefix(2).map(\.name).joined(separator: " · ")
             tasteTag(label: "风格", value: genres)
           }
-        }
-
-        if !summary.eraDistribution.isEmpty {
-          Divider()
-          HStack(spacing: 10) {
-            ForEach(summary.eraDistribution.prefix(4), id: \.era) { item in
-              VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                  Text(item.era.rawValue)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                  Spacer()
-                  Text("\(Int(round(item.ratio * 100)))%")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(IMusicPalette.accent)
-                }
-                GeometryReader { geo in
-                  ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.16))
-                    Capsule()
-                      .fill(IMusicPalette.accent)
-                      .frame(width: max(4, geo.size.width * item.ratio))
-                  }
-                }
-                .frame(height: 5)
-              }
-            }
-          }
+          Spacer(minLength: 0)
         }
       }
     }
-    .padding(15)
+    .padding(14)
     .background(
       LinearGradient(
         colors: [IMusicPalette.accent.opacity(0.12), Color.indigo.opacity(0.10)],
@@ -247,22 +277,28 @@ struct LibraryView: View {
     }
   }
 
-  private func tasteTag(label: String, value: String) -> some View {
-    HStack(spacing: 4) {
-      Text(label)
-        .foregroundStyle(.secondary)
-      Text(value)
-        .foregroundStyle(IMusicPalette.accent)
-        .lineLimit(1)
+  private func heatmapColor(level: Int) -> Color {
+    switch level {
+    case 1: return IMusicPalette.accent.opacity(0.28)
+    case 2: return IMusicPalette.accent.opacity(0.60)
+    case 3: return IMusicPalette.accent
+    default: return Color.secondary.opacity(0.14)
     }
-    .font(.system(size: 11.5, weight: .semibold))
-    .padding(.horizontal, 9)
-    .padding(.vertical, 5)
-    .background(Color(.systemBackground).opacity(0.85))
-    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
   }
 
-  private func quickRow(icon: String, colors: [Color], title: String, count: Int) -> some View {
+  private func tasteTag(label: String, value: String) -> some View {
+    HStack(spacing: 4) {
+      Text(label).foregroundStyle(.secondary)
+      Text(value).foregroundStyle(IMusicPalette.accent).lineLimit(1)
+    }
+    .font(.system(size: 11, weight: .semibold))
+    .padding(.horizontal, 8)
+    .padding(.vertical, 4)
+    .background(Color(.systemBackground).opacity(0.85))
+    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+  }
+
+  private func quickRow(icon: String, colors: [Color], title: String, subtitle: String?, count: String) -> some View {
     HStack(spacing: 12) {
       Image(systemName: icon)
         .font(.system(size: 14, weight: .semibold))
@@ -271,13 +307,20 @@ struct LibraryView: View {
         .background(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-      Text(title)
-        .font(.body.weight(.medium))
-        .foregroundStyle(.primary)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(.body.weight(.medium))
+          .foregroundStyle(.primary)
+        if let sub = subtitle {
+          Text(sub)
+            .font(.caption2)
+            .foregroundStyle(.green)
+        }
+      }
 
       Spacer()
 
-      Text("\(count)")
+      Text(count)
         .font(.subheadline)
         .foregroundStyle(.secondary)
       Image(systemName: "chevron.right")
@@ -289,10 +332,98 @@ struct LibraryView: View {
   }
 }
 
+struct ExternalPlaylistImportSheet: View {
+  @EnvironmentObject private var libraryStore: LibraryStore
+  @EnvironmentObject private var player: AudioPlayerManager
+  @Environment(\.dismiss) private var dismiss
+
+  @State private var inputText = ""
+  @State private var fallbackPlatform: MusicPlatform = .wy
+  @State private var isImporting = false
+  @State private var errorMsg: String?
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          TextField("粘贴网易云 / QQ 歌单分享链接或歌单 ID", text: $inputText, axis: .vertical)
+            .lineLimit(2...4)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+
+          Picker("纯数字 ID 默认平台", selection: $fallbackPlatform) {
+            Text("网易云音乐").tag(MusicPlatform.wy)
+            Text("QQ 音乐").tag(MusicPlatform.tx)
+          }
+        } header: {
+          Text("外部歌单链接")
+        } footer: {
+          Text("直接复制 App 里的歌单分享文案粘贴进来即可，会自动识别链接并抓取歌单曲目到本地资料库。")
+        }
+
+        if let err = errorMsg {
+          Section {
+            Text(err)
+              .font(.footnote)
+              .foregroundStyle(.red)
+          }
+        }
+
+        Section {
+          Button {
+            startImport()
+          } label: {
+            HStack {
+              Spacer()
+              if isImporting {
+                ProgressView().padding(.trailing, 6)
+                Text("正在解析歌单...")
+              } else {
+                Text("解析并导入到本地歌单")
+                  .fontWeight(.semibold)
+              }
+              Spacer()
+            }
+            .foregroundStyle(IMusicPalette.accent)
+          }
+          .disabled(isImporting || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+      .navigationTitle("导入外部歌单")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("取消") { dismiss() }
+        }
+      }
+    }
+    .presentationDetents([.medium])
+  }
+
+  private func startImport() {
+    isImporting = true
+    errorMsg = nil
+    let raw = inputText
+    let plat = fallbackPlatform
+    Task {
+      defer { isImporting = false }
+      do {
+        let imported = try await ExternalPlaylistImporter.importPlaylist(from: raw, preferredPlatform: plat)
+        libraryStore.importPlaylist(name: imported.name, songs: imported.songs)
+        player.showBanner("已导入「\(imported.name)」共 \(imported.songs.count) 首")
+        dismiss()
+      } catch {
+        errorMsg = error.localizedDescription
+      }
+    }
+  }
+}
+
 struct SongCollectionDetailView: View {
   let title: String
   let songs: [Song]
   let playlist: UserPlaylist?
+  let onOpenPlayer: () -> Void
 
   @EnvironmentObject private var player: AudioPlayerManager
   @EnvironmentObject private var libraryStore: LibraryStore
@@ -319,6 +450,7 @@ struct SongCollectionDetailView: View {
             if let first = liveSongs.first {
               player.playMode = .smartShuffle
               player.play(song: first, in: liveSongs)
+              onOpenPlayer()
             }
           } label: {
             Label("智能随机播放全部 (\(liveSongs.count) 首)", systemImage: "shuffle")
@@ -332,7 +464,7 @@ struct SongCollectionDetailView: View {
 
       Section {
         if liveSongs.isEmpty {
-          ContentUnavailableView("暂无歌曲", systemImage: "music.note", description: Text("去搜索喜欢的歌曲并添加进来吧"))
+          ContentUnavailableView("暂无歌曲", systemImage: "music.note", description: Text("去发现页搜歌或逛逛排行榜吧"))
         } else {
           ForEach(liveSongs) { song in
             SongRowView(
@@ -340,6 +472,7 @@ struct SongCollectionDetailView: View {
               isPlayingCurrent: player.currentSong?.id == song.id,
               onPlay: {
                 player.play(song: song, in: liveSongs)
+                onOpenPlayer()
               },
               onAddToPlaylist: {
                 songForPlaylist = song
@@ -358,6 +491,7 @@ struct SongCollectionDetailView: View {
         }
       }
     }
+    .contentMargins(.bottom, 96, for: .scrollContent)
     .navigationTitle(playlist.flatMap { pl in libraryStore.playlists.first(where: { $0.id == pl.id })?.name } ?? title)
     .toolbar {
       if let pl = playlist {
@@ -393,6 +527,8 @@ struct SongCollectionDetailView: View {
 }
 
 struct TasteProfileDetailSheet: View {
+  let onOpenPlayer: () -> Void
+
   @EnvironmentObject private var tasteProfile: TasteProfileStore
   @EnvironmentObject private var player: AudioPlayerManager
   @Environment(\.dismiss) private var dismiss
@@ -404,19 +540,24 @@ struct TasteProfileDetailSheet: View {
         Section {
           HStack {
             VStack(alignment: .leading, spacing: 4) {
+              Text("听歌生物钟")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Text(tasteProfile.summary.listeningPersona)
+                .font(.headline.bold())
+              if !tasteProfile.summary.peakHourLabel.isEmpty {
+                Text(tasteProfile.summary.peakHourLabel)
+                  .font(.caption)
+                  .foregroundStyle(IMusicPalette.accent)
+              }
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
               Text("累计有效收听")
                 .font(.caption)
                 .foregroundStyle(.secondary)
               Text(String(format: "%.1f 分钟", tasteProfile.summary.totalListeningMinutes))
-                .font(.title2.bold())
-            }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 4) {
-              Text("有效收听次数")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-              Text("\(tasteProfile.summary.totalTracksListened) 次")
-                .font(.title2.bold())
+                .font(.title3.bold())
                 .foregroundStyle(IMusicPalette.accent)
             }
           }
@@ -424,7 +565,10 @@ struct TasteProfileDetailSheet: View {
 
           Button {
             dismiss()
-            Task { await player.startSmartRoaming() }
+            Task {
+              await player.startSmartRoaming()
+              onOpenPlayer()
+            }
           } label: {
             Label("按当前品味开启智能随机漫游", systemImage: "sparkles")
               .foregroundStyle(IMusicPalette.accent)

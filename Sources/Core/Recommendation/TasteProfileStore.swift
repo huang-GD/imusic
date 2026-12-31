@@ -21,12 +21,22 @@ struct TasteMetricItem: Identifiable, Sendable {
   let ratio: Double
 }
 
+struct DailyHeatmapPoint: Identifiable, Sendable {
+  let id: String
+  let date: Date
+  let minutes: Double
+  let level: Int // 0...3
+}
+
 struct TasteSummary: Sendable {
   let totalListeningMinutes: Double
   let totalTracksListened: Int
   let topArtists: [TasteMetricItem]
   let topGenres: [TasteMetricItem]
   let eraDistribution: [(era: MusicEra, ratio: Double)]
+  let last30DaysHeatmap: [DailyHeatmapPoint]
+  let listeningPersona: String
+  let peakHourLabel: String
 
   var isEmpty: Bool {
     totalTracksListened == 0
@@ -37,7 +47,10 @@ struct TasteSummary: Sendable {
     totalTracksListened: 0,
     topArtists: [],
     topGenres: [],
-    eraDistribution: []
+    eraDistribution: [],
+    last30DaysHeatmap: [],
+    listeningPersona: "等待你的第一首歌",
+    peakHourLabel: ""
   )
 }
 
@@ -216,12 +229,63 @@ final class TasteProfileStore: ObservableObject {
       return (era, s / totalEraScore)
     }
 
+    // 30-day listening heatmap & peak listening clock persona
+    let cal = Calendar.current
+    let todayStart = cal.startOfDay(for: now)
+    var dayMinutes: [Date: Double] = [:]
+    var hourMinutes = [Double](repeating: 0, count: 24)
+    for ev in events where ev.listenedSeconds >= 15 {
+      let mins = ev.listenedSeconds / 60.0
+      let day = cal.startOfDay(for: ev.timestamp)
+      dayMinutes[day, default: 0] += mins
+      let hour = cal.component(.hour, from: ev.timestamp)
+      if (0..<24).contains(hour) {
+        hourMinutes[hour] += mins
+      }
+    }
+
+    let dayFmt = DateFormatter()
+    dayFmt.dateFormat = "MM-dd"
+    var heatmap: [DailyHeatmapPoint] = []
+    for offset in stride(from: -29, through: 0, by: 1) {
+      if let d = cal.date(byAdding: .day, value: offset, to: todayStart) {
+        let mins = dayMinutes[d] ?? 0
+        let level: Int
+        if mins <= 0.1 { level = 0 }
+        else if mins < 15 { level = 1 }
+        else if mins < 45 { level = 2 }
+        else { level = 3 }
+        heatmap.append(DailyHeatmapPoint(id: dayFmt.string(from: d), date: d, minutes: mins, level: level))
+      }
+    }
+
+    let peakHour = hourMinutes.enumerated().max(by: { $0.element < $1.element })?.offset ?? 21
+    let peakMinutes = hourMinutes[peakHour]
+    let persona: String
+    let peakLabel: String
+    if peakMinutes <= 0 {
+      persona = "音乐探索新手"
+      peakLabel = ""
+    } else {
+      peakLabel = String(format: "%02d:00 最活跃", peakHour)
+      switch peakHour {
+      case 5..<10: persona = "清晨元气听歌党"
+      case 10..<14: persona = "午间放松听歌党"
+      case 14..<18: persona = "午后专注听歌党"
+      case 18..<22: persona = "傍晚通勤听歌党"
+      default: persona = "深夜单曲循环党"
+      }
+    }
+
     self.summary = TasteSummary(
       totalListeningMinutes: totalSeconds / 60.0,
       totalTracksListened: events.filter { $0.listenedSeconds >= 15 }.count,
       topArtists: topArtists,
       topGenres: topGenres,
-      eraDistribution: eraDist
+      eraDistribution: eraDist,
+      last30DaysHeatmap: heatmap,
+      listeningPersona: persona,
+      peakHourLabel: peakLabel
     )
   }
 

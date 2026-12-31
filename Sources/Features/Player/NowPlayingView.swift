@@ -1,19 +1,20 @@
 import AVKit
 import SwiftUI
 
+/// Full standalone Player tab (no sheet, no pull-down dismiss).
 struct NowPlayingView: View {
+  let onJumpToDiscover: () -> Void
+
   @EnvironmentObject private var player: AudioPlayerManager
   @EnvironmentObject private var libraryStore: LibraryStore
   @EnvironmentObject private var downloadManager: DownloadManager
   @EnvironmentObject private var sourceManager: LXSourceManager
   @EnvironmentObject private var tasteProfile: TasteProfileStore
-  @Environment(\.dismiss) private var dismiss
 
   @State private var showLyrics = false
   @State private var showQueueSheet = false
   @State private var showAddToPlaylist = false
-  @State private var isDraggingSlider = false
-  @State private var dragProgress: Double = 0
+  @State private var showPosterSheet = false
 
   var body: some View {
     let song = player.currentSong
@@ -21,46 +22,68 @@ struct NowPlayingView: View {
       IMusicPalette.ambientBackground(for: song?.name ?? "iMusic")
         .ignoresSafeArea()
 
-      VStack(spacing: 0) {
-        // Grabber & Top Bar
-        Capsule()
-          .fill(Color.white.opacity(0.32))
-          .frame(width: 40, height: 5)
-          .padding(.top, 10)
-
-        HStack {
-          if let s = song {
+      if let s = song {
+        VStack(spacing: 0) {
+          // Top Status & Quick Tools
+          HStack(spacing: 8) {
             Text("落雪音源 · \(s.platform.displayName)")
-              .font(.caption.weight(.medium))
-              .foregroundStyle(.white.opacity(0.72))
-          }
-          Spacer()
-          Button {
-            dismiss()
-          } label: {
-            Image(systemName: "chevron.down")
-              .font(.system(size: 14, weight: .bold))
-              .foregroundStyle(.white)
-              .frame(width: 30, height: 30)
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.white.opacity(0.75))
+
+            Spacer()
+
+            Button {
+              player.lockScreenLyricsEnabled.toggle()
+              player.showBanner(player.lockScreenLyricsEnabled ? "已开启锁屏/车载实时歌词" : "已关闭锁屏/车载实时歌词")
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "car.fill")
+                  .font(.system(size: 11))
+                Text(player.lockScreenLyricsEnabled ? "车载词 开" : "车载词")
+                  .font(.system(size: 11, weight: .semibold))
+              }
+              .padding(.horizontal, 9)
+              .padding(.vertical, 5)
+              .background(player.lockScreenLyricsEnabled ? Color.green.opacity(0.28) : Color.white.opacity(0.14))
+              .foregroundStyle(player.lockScreenLyricsEnabled ? Color(red: 0.65, green: 0.98, blue: 0.78) : .white.opacity(0.85))
+              .clipShape(Capsule())
+            }
+
+            Button {
+              showPosterSheet = true
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "photo.artframe")
+                  .font(.system(size: 11))
+                Text("海报")
+                  .font(.system(size: 11, weight: .semibold))
+              }
+              .padding(.horizontal, 9)
+              .padding(.vertical, 5)
               .background(Color.white.opacity(0.14))
-              .clipShape(Circle())
+              .foregroundStyle(.white.opacity(0.9))
+              .clipShape(Capsule())
+            }
           }
-        }
-        .padding(.horizontal, 24)
-        .padding(.top, 6)
+          .padding(.horizontal, 24)
+          .padding(.top, 12)
 
-        // Stage: Artwork or Apple Music Fullscreen Scrolling Lyrics
-        if showLyrics {
-          lyricsStage
+          // Stage: Artwork or Isolated High-FPS Lyrics Scroll
+          if showLyrics {
+            PlayerLyricsScrollView(
+              lyrics: player.lyrics,
+              progress: player.progress,
+              onSeek: { player.seek(to: $0) },
+              onTapEmpty: { withAnimation { showLyrics = false } }
+            )
             .transition(.opacity)
-        } else {
-          artworkStage(song: song)
-            .transition(.opacity)
-        }
+          } else {
+            artworkStage(song: s)
+              .transition(.opacity)
+          }
 
-        // Song Info & Actions
-        if let s = song {
-          VStack(spacing: 12) {
+          // Song Info + Badges + Isolated Progress + Transport
+          VStack(spacing: 11) {
             HStack(alignment: .center) {
               VStack(alignment: .leading, spacing: 3) {
                 Text(s.name)
@@ -69,18 +92,18 @@ struct NowPlayingView: View {
                   .lineLimit(1)
                 Text(s.artist)
                   .font(.body)
-                  .foregroundStyle(.white.opacity(0.7))
+                  .foregroundStyle(.white.opacity(0.72))
                   .lineLimit(1)
               }
               Spacer()
-              HStack(spacing: 12) {
+              HStack(spacing: 14) {
                 Button {
                   let liked = libraryStore.toggleFavorite(s)
                   if liked { tasteProfile.recordPositiveSignal(song: s, weightSeconds: 240) }
                 } label: {
                   Image(systemName: libraryStore.isFavorite(s) ? "heart.fill" : "heart")
                     .font(.system(size: 20))
-                    .foregroundStyle(libraryStore.isFavorite(s) ? IMusicPalette.accent : .white.opacity(0.75))
+                    .foregroundStyle(libraryStore.isFavorite(s) ? IMusicPalette.accent : .white.opacity(0.78))
                 }
 
                 Button {
@@ -90,7 +113,7 @@ struct NowPlayingView: View {
                 } label: {
                   Image(systemName: downloadManager.isDownloaded(s) ? "checkmark.circle.fill" : "arrow.down.circle")
                     .font(.system(size: 20))
-                    .foregroundStyle(downloadManager.isDownloaded(s) ? .green : .white.opacity(0.75))
+                    .foregroundStyle(downloadManager.isDownloaded(s) ? .green : .white.opacity(0.78))
                 }
 
                 Button {
@@ -98,12 +121,12 @@ struct NowPlayingView: View {
                 } label: {
                   Image(systemName: "text.badge.plus")
                     .font(.system(size: 19))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(.white.opacity(0.78))
                 }
               }
             }
 
-            // Badges: Quality + Smart Shuffle Reason + Offline
+            // Badges
             ScrollView(.horizontal, showsIndicators: false) {
               HStack(spacing: 8) {
                 badge((player.currentQuality ?? .flac).badgeTitle, bg: Color.white.opacity(0.14), fg: .white)
@@ -120,38 +143,11 @@ struct NowPlayingView: View {
               }
             }
 
-            // Progress Slider
-            VStack(spacing: 5) {
-              Slider(
-                value: Binding(
-                  get: {
-                    if isDraggingSlider { return dragProgress }
-                    return player.duration > 0 ? min(player.currentTime, player.duration) : 0
-                  },
-                  set: { newVal in
-                    dragProgress = newVal
-                  }
-                ),
-                in: 0...max(player.duration, 1),
-                onEditingChanged: { editing in
-                  isDraggingSlider = editing
-                  if !editing {
-                    player.seek(to: dragProgress)
-                  }
-                }
-              )
-              .tint(.white)
-
-              HStack {
-                Text(formatTime(isDraggingSlider ? dragProgress : player.currentTime))
-                Spacer()
-                Text(formatTime(player.duration))
-              }
-              .font(.caption2.monospacedDigit())
-              .foregroundStyle(.white.opacity(0.6))
+            PlayerProgressBarView(progress: player.progress) { target in
+              player.seek(to: target)
             }
 
-            // Transport Controls (Only 2 Play Modes: Smart Shuffle <-> Repeat One)
+            // Transport Controls (2 Modes Only: Smart Shuffle <-> Repeat One)
             HStack {
               Button {
                 player.togglePlayMode()
@@ -170,7 +166,7 @@ struct NowPlayingView: View {
                 player.playPrevious()
               } label: {
                 Image(systemName: "backward.fill")
-                  .font(.system(size: 28))
+                  .font(.system(size: 27))
                   .foregroundStyle(.white)
               }
 
@@ -182,12 +178,12 @@ struct NowPlayingView: View {
                 ZStack {
                   Circle()
                     .fill(Color.white.opacity(0.18))
-                    .frame(width: 68, height: 68)
+                    .frame(width: 66, height: 66)
                   if player.isLoadingTrack {
                     ProgressView().tint(.white)
                   } else {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                      .font(.system(size: 30, weight: .bold))
+                      .font(.system(size: 28, weight: .bold))
                       .foregroundStyle(.white)
                       .offset(x: player.isPlaying ? 0 : 2)
                   }
@@ -200,7 +196,7 @@ struct NowPlayingView: View {
                 player.playNext(manualTrigger: true)
               } label: {
                 Image(systemName: "forward.fill")
-                  .font(.system(size: 28))
+                  .font(.system(size: 27))
                   .foregroundStyle(.white)
               }
 
@@ -211,23 +207,23 @@ struct NowPlayingView: View {
               } label: {
                 Image(systemName: "list.bullet")
                   .font(.system(size: 19, weight: .semibold))
-                  .foregroundStyle(.white.opacity(0.85))
+                  .foregroundStyle(.white.opacity(0.86))
                   .frame(width: 40, height: 40)
               }
             }
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
 
             // Bottom Footer Tools
             HStack {
               Button {
-                withAnimation(.easeInOut(duration: 0.25)) {
+                withAnimation(.easeInOut(duration: 0.24)) {
                   showLyrics.toggle()
                 }
               } label: {
                 Image(systemName: "quote.bubble.fill")
-                  .font(.system(size: 19))
-                  .foregroundStyle(showLyrics ? .white : .white.opacity(0.65))
-                  .frame(width: 40, height: 40)
+                  .font(.system(size: 18))
+                  .foregroundStyle(showLyrics ? .white : .white.opacity(0.68))
+                  .frame(width: 38, height: 38)
                   .background(showLyrics ? Color.white.opacity(0.22) : Color.clear)
                   .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
               }
@@ -237,11 +233,11 @@ struct NowPlayingView: View {
               Button {
                 player.togglePlayMode()
               } label: {
-                Text(player.playMode == .repeatOne ? "单曲循环中 · 点此切智能随机" : "✦ 智能随机中 · 点此切单曲循环")
+                Text(player.playMode == .repeatOne ? "单曲循环 · 点此切智能随机" : "✦ 智能随机 · 点此切单曲循环")
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(player.playMode == .repeatOne ? Color(red: 1, green: 0.82, blue: 0.85) : .white.opacity(0.88))
                   .padding(.horizontal, 12)
-                  .padding(.vertical, 7)
+                  .padding(.vertical, 6)
                   .background(player.playMode == .repeatOne ? IMusicPalette.accent.opacity(0.32) : Color.white.opacity(0.14))
                   .clipShape(Capsule())
               }
@@ -249,12 +245,14 @@ struct NowPlayingView: View {
               Spacer()
 
               AirPlayRouteButton()
-                .frame(width: 40, height: 40)
+                .frame(width: 38, height: 38)
             }
           }
-          .padding(.horizontal, 26)
-          .padding(.bottom, 22)
+          .padding(.horizontal, 24)
+          .padding(.bottom, 96) // Clear space for custom 5-tab bottom bar
         }
+      } else {
+        emptyPlayerState
       }
     }
     .sheet(isPresented: $showQueueSheet) {
@@ -265,88 +263,74 @@ struct NowPlayingView: View {
         AddToPlaylistSheet(song: s)
       }
     }
-  }
-
-  private func artworkStage(song: Song?) -> some View {
-    VStack {
-      Spacer()
-      ArtworkView(
-        urlString: song?.coverURL,
-        title: song?.name ?? "iMusic",
-        size: 280,
-        cornerRadius: 20
-      )
-      .shadow(color: .black.opacity(0.45), radius: 28, y: 14)
-      .scaleEffect(player.isPlaying ? 1.0 : 0.86)
-      .animation(.spring(response: 0.45, dampingFraction: 0.78), value: player.isPlaying)
-      .onTapGesture {
-        withAnimation(.easeInOut(duration: 0.25)) {
-          showLyrics = true
-        }
+    .sheet(isPresented: $showPosterSheet) {
+      if let s = song {
+        LyricPosterSheet(song: s, lyrics: player.lyrics, initialIndex: player.progress.currentLyricIndex)
       }
-      Spacer()
     }
   }
 
-  private var lyricsStage: some View {
-    Group {
-      if player.lyrics.isEmpty {
-        VStack(spacing: 10) {
-          Spacer()
-          Image(systemName: "text.quote")
-            .font(.system(size: 32))
-            .foregroundStyle(.white.opacity(0.45))
-          Text("暂无同步歌词")
-            .font(.headline)
-            .foregroundStyle(.white.opacity(0.65))
-          Text("点击返回封面")
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.4))
-          Spacer()
+  private var emptyPlayerState: some View {
+    VStack(spacing: 18) {
+      Image(systemName: "snowflake")
+        .font(.system(size: 56, weight: .light))
+        .foregroundStyle(.white.opacity(0.85))
+      Text("还没有正在播放的歌曲")
+        .font(.title3.bold())
+        .foregroundStyle(.white)
+      Text("去「发现」逛逛各大榜单，或直接开启私人智能漫游")
+        .font(.subheadline)
+        .foregroundStyle(.white.opacity(0.68))
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 36)
+
+      HStack(spacing: 12) {
+        Button {
+          onJumpToDiscover()
+        } label: {
+          Text("逛排行榜")
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(Color.white.opacity(0.18))
+            .foregroundStyle(.white)
+            .clipShape(Capsule())
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        .onTapGesture {
-          withAnimation { showLyrics = false }
-        }
-      } else {
-        ScrollViewReader { proxy in
-          ScrollView(showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 20) {
-              ForEach(Array(player.lyrics.enumerated()), id: \.element.id) { index, line in
-                let isActive = index == player.currentLyricIndex
-                VStack(alignment: .leading, spacing: 4) {
-                  Text(line.text)
-                    .font(.system(size: isActive ? 23 : 19, weight: .bold))
-                    .foregroundStyle(isActive ? .white : .white.opacity(0.35))
-                  if let trans = line.translation, !trans.isEmpty {
-                    Text(trans)
-                      .font(.system(size: isActive ? 15 : 13.5, weight: .medium))
-                      .foregroundStyle(isActive ? .white.opacity(0.85) : .white.opacity(0.28))
-                  }
-                }
-                .id(index)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                  player.seek(to: line.time)
-                }
-                .animation(.easeOut(duration: 0.22), value: isActive)
-              }
-            }
-            .padding(.horizontal, 26)
-            .padding(.vertical, 48)
-          }
-          .onChange(of: player.currentLyricIndex) { _, newIdx in
-            withAnimation(.easeInOut(duration: 0.35)) {
-              proxy.scrollTo(newIdx, anchor: .center)
-            }
-          }
-          .onAppear {
-            proxy.scrollTo(player.currentLyricIndex, anchor: .center)
-          }
+
+        Button {
+          Task { await player.startSmartRoaming() }
+        } label: {
+          Label("智能漫游", systemImage: "sparkles")
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(IMusicPalette.accent)
+            .foregroundStyle(.white)
+            .clipShape(Capsule())
         }
       }
+    }
+    .padding(.bottom, 80)
+  }
+
+  private func artworkStage(song: Song) -> some View {
+    VStack {
+      Spacer(minLength: 8)
+      ArtworkView(
+        urlString: song.coverURL,
+        title: song.name,
+        size: 258,
+        cornerRadius: 20
+      )
+      .shadow(color: .black.opacity(0.45), radius: 26, y: 12)
+      .scaleEffect(player.isPlaying ? 1.0 : 0.87)
+      .animation(.spring(response: 0.45, dampingFraction: 0.8), value: player.isPlaying)
+      .onTapGesture {
+        withAnimation(.easeInOut(duration: 0.24)) {
+          showLyrics = true
+        }
+      }
+      Spacer(minLength: 8)
     }
   }
 
@@ -359,11 +343,112 @@ struct NowPlayingView: View {
       .foregroundStyle(fg)
       .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
   }
+}
+
+/// Isolated subview observing 0.4s playback progress ticks.
+private struct PlayerProgressBarView: View {
+  @ObservedObject var progress: PlaybackProgressStore
+  let onSeek: (TimeInterval) -> Void
+
+  @State private var isDragging = false
+  @State private var dragValue: Double = 0
+
+  var body: some View {
+    VStack(spacing: 4) {
+      Slider(
+        value: Binding(
+          get: {
+            if isDragging { return dragValue }
+            return progress.duration > 0 ? min(progress.currentTime, progress.duration) : 0
+          },
+          set: { dragValue = $0 }
+        ),
+        in: 0...max(progress.duration, 1),
+        onEditingChanged: { editing in
+          isDragging = editing
+          if !editing { onSeek(dragValue) }
+        }
+      )
+      .tint(.white)
+
+      HStack {
+        Text(formatTime(isDragging ? dragValue : progress.currentTime))
+        Spacer()
+        Text(formatTime(progress.duration))
+      }
+      .font(.caption2.monospacedDigit())
+      .foregroundStyle(.white.opacity(0.6))
+    }
+  }
 
   private func formatTime(_ sec: TimeInterval) -> String {
     guard sec.isFinite && sec >= 0 else { return "0:00" }
     let total = Int(sec)
     return String(format: "%d:%02d", total / 60, total % 60)
+  }
+}
+
+/// Isolated subview observing active lyric index without re-rendering parent player chrome.
+private struct PlayerLyricsScrollView: View {
+  let lyrics: [LyricLine]
+  @ObservedObject var progress: PlaybackProgressStore
+  let onSeek: (TimeInterval) -> Void
+  let onTapEmpty: () -> Void
+
+  var body: some View {
+    if lyrics.isEmpty {
+      VStack(spacing: 10) {
+        Spacer()
+        Image(systemName: "text.quote")
+          .font(.system(size: 30))
+          .foregroundStyle(.white.opacity(0.45))
+        Text("暂无同步歌词")
+          .font(.headline)
+          .foregroundStyle(.white.opacity(0.65))
+        Text("点击返回封面")
+          .font(.caption)
+          .foregroundStyle(.white.opacity(0.4))
+        Spacer()
+      }
+      .frame(maxWidth: .infinity)
+      .contentShape(Rectangle())
+      .onTapGesture(perform: onTapEmpty)
+    } else {
+      ScrollViewReader { proxy in
+        ScrollView(showsIndicators: false) {
+          LazyVStack(alignment: .leading, spacing: 18) {
+            ForEach(Array(lyrics.enumerated()), id: \.element.id) { index, line in
+              let isActive = index == progress.currentLyricIndex
+              VStack(alignment: .leading, spacing: 4) {
+                Text(line.text)
+                  .font(.system(size: isActive ? 22 : 18, weight: .bold))
+                  .foregroundStyle(isActive ? .white : .white.opacity(0.35))
+                if let trans = line.translation, !trans.isEmpty {
+                  Text(trans)
+                    .font(.system(size: isActive ? 14.5 : 13, weight: .medium))
+                    .foregroundStyle(isActive ? .white.opacity(0.85) : .white.opacity(0.28))
+                }
+              }
+              .id(index)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .contentShape(Rectangle())
+              .onTapGesture { onSeek(line.time) }
+              .animation(.easeOut(duration: 0.2), value: isActive)
+            }
+          }
+          .padding(.horizontal, 24)
+          .padding(.vertical, 36)
+        }
+        .onChange(of: progress.currentLyricIndex) { _, newIdx in
+          withAnimation(.easeInOut(duration: 0.32)) {
+            proxy.scrollTo(newIdx, anchor: .center)
+          }
+        }
+        .onAppear {
+          proxy.scrollTo(progress.currentLyricIndex, anchor: .center)
+        }
+      }
+    }
   }
 }
 

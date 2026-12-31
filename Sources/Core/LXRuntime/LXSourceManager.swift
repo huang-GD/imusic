@@ -64,7 +64,7 @@ final class LXSourceManager: ObservableObject {
   }
 
   func exportLogsText() -> String {
-    logs.map { "[\($0.formattedTime)] [\($0.level.rawValue)] \($0.message)" }.joined(separator: "\n")
+    logs.reversed().map { "[\($0.formattedTime)] [\($0.level.rawValue)] \($0.message)" }.joined(separator: "\n")
   }
 
   // MARK: - Importing

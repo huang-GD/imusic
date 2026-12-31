@@ -100,12 +100,20 @@ struct LXLogEntry: Identifiable, Sendable {
 
   let id = UUID()
   let timestamp: Date
+  let formattedTime: String
   let level: Level
   let message: String
 
-  var formattedTime: String {
+  private static let formatter: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "HH:mm:ss"
-    return f.string(from: timestamp)
+    return f
+  }()
+
+  init(timestamp: Date = Date(), level: Level, message: String) {
+    self.timestamp = timestamp
+    self.formattedTime = Self.formatter.string(from: timestamp)
+    self.level = level
+    self.message = message
   }
 }

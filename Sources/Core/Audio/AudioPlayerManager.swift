@@ -3,24 +3,41 @@ import Foundation
 import MediaPlayer
 import UIKit
 
+/// Isolated high-frequency progress store so 0.4s playback ticks NEVER trigger
+/// body re-evaluations in Search / Discover / Library / Sources scrolling views.
+@MainActor
+final class PlaybackProgressStore: ObservableObject {
+  @Published var currentTime: TimeInterval = 0
+  @Published var duration: TimeInterval = 0
+  @Published var currentLyricIndex: Int = 0
+}
+
 @MainActor
 final class AudioPlayerManager: ObservableObject {
+  let progress = PlaybackProgressStore()
+
   @Published private(set) var currentSong: Song?
   @Published private(set) var queue: [Song] = []
   @Published private(set) var isPlaying = false
   @Published private(set) var isLoadingTrack = false
-  @Published private(set) var currentTime: TimeInterval = 0
-  @Published private(set) var duration: TimeInterval = 0
   @Published var playMode: PlayMode = .smartShuffle {
+    didSet { UserDefaults.standard.set(playMode.rawValue, forKey: Self.playModeKey) }
+  }
+  @Published var lockScreenLyricsEnabled: Bool = true {
     didSet {
-      UserDefaults.standard.set(playMode.rawValue, forKey: Self.playModeKey)
+      UserDefaults.standard.set(lockScreenLyricsEnabled, forKey: Self.lockLyricsKey)
+      updateNowPlayingInfo()
     }
+  }
+  @Published var audioFadeEnabled: Bool = true {
+    didSet { UserDefaults.standard.set(audioFadeEnabled, forKey: Self.audioFadeKey) }
   }
   @Published private(set) var currentQuality: AudioQuality?
   @Published private(set) var isPlayingOffline = false
   @Published private(set) var lyrics: [LyricLine] = []
-  @Published private(set) var currentLyricIndex: Int = 0
   @Published private(set) var currentRecommendReason: String?
+  @Published private(set) var roamPreviewSongs: [Song] = []
+  @Published private(set) var activeRoamChannel: RoamChannel = .comprehensive
   @Published var statusBanner: String?
 
   private let player = AVPlayer()
@@ -36,6 +53,10 @@ final class AudioPlayerManager: ObservableObject {
   private var lastTickDate: Date?
   private var artworkCache: [String: UIImage] = [:]
   private var loadTask: Task<Void, Never>?
+  private var fadeTask: Task<Void, Never>?
+  private var hasLoadedCurrentItem = false
+
+  private let snapshotURL: URL
 
   nonisolated(unsafe) private var timeObserverToken: Any?
   nonisolated(unsafe) private var endObserver: NSObjectProtocol?
@@ -43,6 +64,15 @@ final class AudioPlayerManager: ObservableObject {
   nonisolated(unsafe) private var routeObserver: NSObjectProtocol?
 
   private static let playModeKey = "imusic.player.playMode"
+  private static let lockLyricsKey = "imusic.player.lockScreenLyrics"
+  private static let audioFadeKey = "imusic.player.audioFade"
+
+  private struct PlaybackSnapshot: Codable {
+    let song: Song
+    let queue: [Song]
+    let quality: AudioQuality?
+    let reason: String?
+  }
 
   init(
     sourceManager: LXSourceManager,
@@ -57,11 +87,21 @@ final class AudioPlayerManager: ObservableObject {
     self.downloadManager = downloadManager
     self.tasteProfile = tasteProfile
 
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    self.snapshotURL = docs.appendingPathComponent("last_playback_snapshot.json")
+
     if let raw = UserDefaults.standard.string(forKey: Self.playModeKey),
        let saved = PlayMode(rawValue: raw) {
       self.playMode = saved
     }
+    if UserDefaults.standard.object(forKey: Self.lockLyricsKey) != nil {
+      self.lockScreenLyricsEnabled = UserDefaults.standard.bool(forKey: Self.lockLyricsKey)
+    }
+    if UserDefaults.standard.object(forKey: Self.audioFadeKey) != nil {
+      self.audioFadeEnabled = UserDefaults.standard.bool(forKey: Self.audioFadeKey)
+    }
 
+    restoreLastPlaybackSnapshot()
     configureAudioSession()
     setupRemoteCommands()
     setupPlayerObservers()
@@ -104,12 +144,14 @@ final class AudioPlayerManager: ObservableObject {
     if recentPlayedIDs.count > 30 { recentPlayedIDs.removeFirst() }
 
     self.lyrics = []
-    self.currentLyricIndex = 0
-    self.currentTime = 0
-    self.duration = enriched.duration
+    self.progress.currentLyricIndex = 0
+    self.progress.currentTime = 0
+    self.progress.duration = enriched.duration
     self.accumulatedListenSeconds = 0
     self.lastTickDate = nil
+    self.hasLoadedCurrentItem = false
     self.libraryStore.recordPlayed(enriched)
+    savePlaybackSnapshot()
 
     loadTask?.cancel()
     loadTask = Task { [weak self] in
@@ -119,27 +161,29 @@ final class AudioPlayerManager: ObservableObject {
 
   func togglePlayPause() {
     if isPlaying {
-      player.pause()
-      isPlaying = false
-      lastTickDate = nil
-      updateNowPlayingInfo()
-    } else if currentSong != nil {
-      activateAudioSession()
-      player.play()
-      isPlaying = true
-      lastTickDate = Date()
-      updateNowPlayingInfo()
+      pauseWithOptionalFade()
+    } else if let song = currentSong {
+      if hasLoadedCurrentItem && player.currentItem != nil {
+        activateAudioSession()
+        resumeWithOptionalFade()
+      } else {
+        // Cold-start restored song: resolve stream or local file and start playing
+        loadTask?.cancel()
+        loadTask = Task { [weak self] in
+          await self?.prepareAndStartPlayback(song: song)
+        }
+      }
     } else if let first = queue.first ?? libraryStore.favorites.first ?? libraryStore.recentHistory.first {
       play(song: first)
     }
   }
 
   func seek(to seconds: TimeInterval) {
-    let clamped = max(0, min(seconds, max(duration, 1)))
+    let clamped = max(0, min(seconds, max(progress.duration, 1)))
     let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
     player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
       Task { @MainActor [weak self] in
-        self?.currentTime = clamped
+        self?.progress.currentTime = clamped
         self?.updateLyricIndex(for: clamped)
         self?.updateNowPlayingInfo()
       }
@@ -157,7 +201,6 @@ final class AudioPlayerManager: ObservableObject {
       return
     }
 
-    // Smart shuffle selection across queue (or fallback to favorites/history + roaming)
     var candidatePool = queue
     if candidatePool.count <= 1 {
       let extra = (libraryStore.favorites + libraryStore.recentHistory).filter { s in
@@ -167,7 +210,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     if candidatePool.count <= 1 {
-      Task { await startSmartRoaming() }
+      Task { await startSmartRoaming(channel: activeRoamChannel) }
       return
     }
 
@@ -183,7 +226,7 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   func playPrevious() {
-    if currentTime > 5 {
+    if progress.currentTime > 5 {
       seek(to: 0)
       return
     }
@@ -192,11 +235,13 @@ final class AudioPlayerManager: ObservableObject {
       self.currentSong = prev
       self.currentRecommendReason = "✦ 上一首歌曲"
       self.lyrics = []
-      self.currentLyricIndex = 0
-      self.currentTime = 0
-      self.duration = prev.duration
+      self.progress.currentLyricIndex = 0
+      self.progress.currentTime = 0
+      self.progress.duration = prev.duration
       self.accumulatedListenSeconds = 0
       self.lastTickDate = nil
+      self.hasLoadedCurrentItem = false
+      savePlaybackSnapshot()
       loadTask?.cancel()
       loadTask = Task { [weak self] in
         await self?.prepareAndStartPlayback(song: prev)
@@ -206,23 +251,31 @@ final class AudioPlayerManager: ObservableObject {
     }
   }
 
-  func startSmartRoaming() async {
-    playMode = .smartShuffle
-    showBanner("正在按你的听歌品味生成智能漫游...")
-
-    let queries = SmartShuffleEngine.generateRoamQueries(from: tasteProfile)
+  func refreshRoamCandidates(channel: RoamChannel) async {
+    activeRoamChannel = channel
+    let queries = SmartShuffleEngine.generateRoamQueries(from: tasteProfile, channel: channel)
     var discovered: [Song] = []
     for query in queries.prefix(2) {
       let results = await searchService.search(keyword: query, platform: nil, page: 1, limit: 12)
       discovered.append(contentsOf: results)
     }
 
-    var mergedPool = libraryStore.favorites + discovered
+    var mergedPool = (channel == .freshExplore ? discovered : libraryStore.favorites + discovered)
     var seen = Set<String>()
     mergedPool = mergedPool.filter { seen.insert($0.id).inserted }
+    roamPreviewSongs = Array(mergedPool.prefix(24))
+  }
+
+  func startSmartRoaming(channel: RoamChannel = .comprehensive) async {
+    playMode = .smartShuffle
+    activeRoamChannel = channel
+    showBanner("正在按「\(channel.title)」生成智能漫游...")
+
+    await refreshRoamCandidates(channel: channel)
+    let mergedPool = roamPreviewSongs.isEmpty ? libraryStore.favorites : roamPreviewSongs
 
     guard !mergedPool.isEmpty else {
-      showBanner("暂无可漫游曲目，请先搜索几首歌")
+      showBanner("暂无可漫游曲目，请先在发现页搜索或点开榜单")
       return
     }
 
@@ -239,6 +292,7 @@ final class AudioPlayerManager: ObservableObject {
 
   func removeFromQueue(_ song: Song) {
     queue.removeAll(where: { $0.id == song.id })
+    savePlaybackSnapshot()
   }
 
   func showBanner(_ message: String) {
@@ -251,18 +305,72 @@ final class AudioPlayerManager: ObservableObject {
     }
   }
 
+  // MARK: - Smooth Audio Fade
+
+  private func resumeWithOptionalFade() {
+    fadeTask?.cancel()
+    if !audioFadeEnabled {
+      player.volume = 1.0
+      player.play()
+      isPlaying = true
+      lastTickDate = Date()
+      updateNowPlayingInfo()
+      return
+    }
+    player.volume = 0.0
+    player.play()
+    isPlaying = true
+    lastTickDate = Date()
+    updateNowPlayingInfo()
+
+    fadeTask = Task { @MainActor [weak self] in
+      guard let self = self else { return }
+      let steps = 10
+      for i in 1...steps {
+        if Task.isCancelled { return }
+        self.player.volume = Float(i) / Float(steps)
+        try? await Task.sleep(nanoseconds: 35_000_000)
+      }
+      self.player.volume = 1.0
+    }
+  }
+
+  private func pauseWithOptionalFade() {
+    fadeTask?.cancel()
+    isPlaying = false
+    lastTickDate = nil
+    updateNowPlayingInfo()
+
+    if !audioFadeEnabled {
+      player.pause()
+      player.volume = 1.0
+      return
+    }
+
+    let startVol = player.volume
+    fadeTask = Task { @MainActor [weak self] in
+      guard let self = self else { return }
+      let steps = 8
+      for i in 1...steps {
+        if Task.isCancelled { return }
+        self.player.volume = max(0, startVol * Float(steps - i) / Float(steps))
+        try? await Task.sleep(nanoseconds: 32_000_000)
+      }
+      self.player.pause()
+      self.player.volume = 1.0
+    }
+  }
+
   // MARK: - Internal Playback Preparation
 
   private func prepareAndStartPlayback(song: Song) async {
     isLoadingTrack = true
     defer { isLoadingTrack = false }
 
-    // Start lyric & cover resolution in background concurrently
     Task { [weak self] in
       await self?.loadLyricsAndArtwork(for: song)
     }
 
-    // 1. Offline local cache first
     if let localURL = downloadManager.localFileURL(for: song) {
       guard !Task.isCancelled else { return }
       isPlayingOffline = true
@@ -271,7 +379,6 @@ final class AudioPlayerManager: ObservableObject {
       return
     }
 
-    // 2. Resolve via active LX Music JS source
     isPlayingOffline = false
     guard sourceManager.status.isReady else {
       isPlaying = false
@@ -283,6 +390,7 @@ final class AudioPlayerManager: ObservableObject {
       let resolved = try await sourceManager.resolvePlayableURL(for: song)
       guard !Task.isCancelled else { return }
       currentQuality = resolved.quality
+      savePlaybackSnapshot()
       startPlayer(with: resolved.url)
     } catch {
       guard !Task.isCancelled else { return }
@@ -295,31 +403,26 @@ final class AudioPlayerManager: ObservableObject {
     activateAudioSession()
     let item = AVPlayerItem(url: url)
     player.replaceCurrentItem(with: item)
-    player.play()
-    isPlaying = true
-    lastTickDate = Date()
-    updateNowPlayingInfo()
+    hasLoadedCurrentItem = true
+    resumeWithOptionalFade()
   }
 
   private func loadLyricsAndArtwork(for song: Song) async {
-    // Cover fallback if platform search lacked one (common on Kugou)
     if song.coverURL == nil || song.coverURL?.isEmpty == true {
       if let pic = await sourceManager.resolvePicFallback(for: song), currentSong?.id == song.id {
         currentSong?.coverURL = pic
+        savePlaybackSnapshot()
       }
     }
 
-    // Fetch cover image for Lock Screen / Control Center
-    if let coverStr = currentSong?.coverURL, let url = URL(string: coverStr) {
+    if let coverStr = currentSong?.coverURL, !coverStr.isEmpty {
       if artworkCache[coverStr] == nil,
-         let (data, _) = try? await URLSession.shared.data(from: url),
-         let img = UIImage(data: data) {
+         let img = await ArtworkImageCache.shared.loadImage(from: coverStr, targetPixelSize: 512) {
         artworkCache[coverStr] = img
       }
       updateNowPlayingInfo()
     }
 
-    // Lyrics: platform first, then LX script fallback
     var rawLrc = ""
     var rawTrans: String?
     if let fetched = await searchService.fetchLyric(for: song), !fetched.lyric.isEmpty {
@@ -333,7 +436,7 @@ final class AudioPlayerManager: ObservableObject {
     guard currentSong?.id == song.id else { return }
     let parsed = LRCParser.parse(lrc: rawLrc, translationLrc: rawTrans)
     self.lyrics = parsed
-    updateLyricIndex(for: currentTime)
+    updateLyricIndex(for: progress.currentTime)
   }
 
   private func flushListeningSession(isRepeat: Bool) {
@@ -341,7 +444,7 @@ final class AudioPlayerManager: ObservableObject {
     tasteProfile.recordListening(
       song: song,
       listenedSeconds: accumulatedListenSeconds,
-      duration: max(duration, song.duration),
+      duration: max(progress.duration, song.duration),
       isRepeatPlay: isRepeat
     )
     accumulatedListenSeconds = 0
@@ -349,7 +452,7 @@ final class AudioPlayerManager: ObservableObject {
 
   private func updateLyricIndex(for time: TimeInterval) {
     guard !lyrics.isEmpty else {
-      currentLyricIndex = 0
+      if progress.currentLyricIndex != 0 { progress.currentLyricIndex = 0 }
       return
     }
     var idx = 0
@@ -360,28 +463,54 @@ final class AudioPlayerManager: ObservableObject {
         break
       }
     }
-    if currentLyricIndex != idx {
-      currentLyricIndex = idx
+    if progress.currentLyricIndex != idx {
+      progress.currentLyricIndex = idx
+      if lockScreenLyricsEnabled {
+        updateNowPlayingInfo()
+      }
     }
   }
 
-  // MARK: - Audio Session & System Lock Screen Controls
+  // MARK: - Persistence of Last Played Song
+
+  private func savePlaybackSnapshot() {
+    guard let song = currentSong else { return }
+    let snap = PlaybackSnapshot(
+      song: song,
+      queue: Array(queue.prefix(60)),
+      quality: currentQuality,
+      reason: currentRecommendReason
+    )
+    if let data = try? JSONEncoder().encode(snap) {
+      try? data.write(to: snapshotURL, options: .atomic)
+    }
+  }
+
+  private func restoreLastPlaybackSnapshot() {
+    guard let data = try? Data(contentsOf: snapshotURL),
+          let snap = try? JSONDecoder().decode(PlaybackSnapshot.self, from: data) else {
+      return
+    }
+    self.currentSong = snap.song
+    self.queue = snap.queue.isEmpty ? [snap.song] : snap.queue
+    self.currentQuality = snap.quality
+    self.currentRecommendReason = snap.reason ?? "✦ 上次播放"
+    self.progress.duration = snap.song.duration
+    self.isPlayingOffline = downloadManager.isDownloaded(snap.song)
+  }
+
+  // MARK: - Audio Session & System Lock Screen / CarPlay / Bluetooth Controls
 
   private func configureAudioSession() {
     do {
-      let session = AVAudioSession.sharedInstance()
-      try session.setCategory(.playback, mode: .default, options: [])
-    } catch {
-      // Handled gracefully on simulator/headless environments
-    }
+      try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+    } catch {}
   }
 
   private func activateAudioSession() {
     do {
       try AVAudioSession.sharedInstance().setActive(true)
-    } catch {
-      // Ignore activation failures on simulator
-    }
+    } catch {}
   }
 
   private func setupPlayerObservers() {
@@ -391,11 +520,13 @@ final class AudioPlayerManager: ObservableObject {
         guard let self = self else { return }
         let sec = cmTime.seconds
         if sec.isFinite && sec >= 0 {
-          self.currentTime = sec
+          self.progress.currentTime = sec
           self.updateLyricIndex(for: sec)
         }
         if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
-          self.duration = itemDur
+          if abs(self.progress.duration - itemDur) > 0.5 {
+            self.progress.duration = itemDur
+          }
         }
         if self.isPlaying {
           let now = Date()
@@ -440,9 +571,7 @@ final class AudioPlayerManager: ObservableObject {
         } else if type == .ended,
                   let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                   AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
-          self.player.play()
-          self.isPlaying = true
-          self.lastTickDate = Date()
+          self.resumeWithOptionalFade()
         }
       }
     }
@@ -522,12 +651,25 @@ final class AudioPlayerManager: ObservableObject {
 
   private func updateNowPlayingInfo() {
     guard let song = currentSong else { return }
+
+    var displayTitle = song.name
+    var displayArtist = song.artist
+    if lockScreenLyricsEnabled,
+       !lyrics.isEmpty,
+       lyrics.indices.contains(progress.currentLyricIndex) {
+      let activeLine = lyrics[progress.currentLyricIndex].text
+      if !activeLine.isEmpty {
+        displayTitle = activeLine
+        displayArtist = "\(song.name) - \(song.artist)"
+      }
+    }
+
     var info: [String: Any] = [
-      MPMediaItemPropertyTitle: song.name,
-      MPMediaItemPropertyArtist: song.artist,
+      MPMediaItemPropertyTitle: displayTitle,
+      MPMediaItemPropertyArtist: displayArtist,
       MPMediaItemPropertyAlbumTitle: song.albumName,
-      MPMediaItemPropertyPlaybackDuration: max(duration, song.duration),
-      MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+      MPMediaItemPropertyPlaybackDuration: max(progress.duration, song.duration),
+      MPNowPlayingInfoPropertyElapsedPlaybackTime: progress.currentTime,
       MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
     ]
     if let coverStr = song.coverURL, let img = artworkCache[coverStr] {

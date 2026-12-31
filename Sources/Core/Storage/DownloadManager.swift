@@ -12,6 +12,7 @@ struct DownloadedTrack: Identifiable, Codable, Hashable, Sendable {
 @MainActor
 final class DownloadManager: ObservableObject {
   @Published private(set) var tracks: [DownloadedTrack] = []
+  @Published private(set) var downloadedIDs: Set<String> = []
   @Published private(set) var activeProgress: [String: Double] = [:]
   @Published private(set) var downloadingSongs: [Song] = []
   @Published var lastError: String?
@@ -27,8 +28,9 @@ final class DownloadManager: ObservableObject {
     load()
   }
 
+  /// O(1) in-memory check so scrolling lists never trigger synchronous disk I/O.
   func isDownloaded(_ song: Song) -> Bool {
-    localFileURL(for: song) != nil
+    downloadedIDs.contains(song.id)
   }
 
   func isDownloading(_ song: Song) -> Bool {
@@ -112,6 +114,7 @@ final class DownloadManager: ObservableObject {
       )
       tracks.removeAll(where: { $0.song.id == song.id })
       tracks.insert(track, at: 0)
+      downloadedIDs.insert(song.id)
       save()
       tasteProfile?.recordPositiveSignal(song: song, weightSeconds: 180)
     } catch {
@@ -123,6 +126,7 @@ final class DownloadManager: ObservableObject {
     let url = downloadsDir.appendingPathComponent(track.fileName)
     try? FileManager.default.removeItem(at: url)
     tracks.removeAll(where: { $0.id == track.id })
+    downloadedIDs.remove(track.song.id)
     save()
   }
 
@@ -132,6 +136,7 @@ final class DownloadManager: ObservableObject {
       try? FileManager.default.removeItem(at: url)
     }
     tracks.removeAll()
+    downloadedIDs.removeAll()
     save()
   }
 
@@ -156,6 +161,7 @@ final class DownloadManager: ObservableObject {
     self.tracks = decoded.filter {
       FileManager.default.fileExists(atPath: downloadsDir.appendingPathComponent($0.fileName).path)
     }
+    self.downloadedIDs = Set(self.tracks.map(\.song.id))
   }
 
   private func save() {
