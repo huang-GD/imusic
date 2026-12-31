@@ -1,13 +1,8 @@
-name: Release (Unsigned IPA)
+name: Release (Unsigned IPA & Source Feed)
 
-# Push a version tag (e.g. v1.0.0) and this builds the unsigned IPA and
-# publishes a GitHub Release with the .ipa attached and auto-generated notes.
-# Same build recipe as "iOS Build (Unsigned IPA)" — this one also cuts the
-# release, so a tag is all it takes to ship.
-#
-#   git tag v1.0.0 && git push origin v1.0.0
-#
-# Or run it manually (workflow_dispatch) and pass a tag.
+# Push a version tag (e.g. v1.2.0) and this builds the unsigned IPA, publishes
+# a GitHub Release with the .ipa attached, and automatically updates apps.json
+# so SideStore / ESign / Feather subscribers receive the update right away.
 
 on:
   push:
@@ -16,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0). Created at the current commit if it doesn't exist."
+        description: "Release tag (e.g. v1.2.0). Created at the current commit if it doesn't exist."
         required: true
 
 concurrency:
@@ -28,13 +23,15 @@ permissions:
 
 jobs:
   release:
-    name: Build & publish release
+    name: Build, publish release & update apps.json
     runs-on: macos-latest
     timeout-minutes: 40
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
@@ -90,7 +87,11 @@ jobs:
           mkdir -p Payload dist
           cp -R "$APP_PATH" Payload/
           zip -qq -r "dist/$IPA" Payload
+          SIZE=$(stat -f%z "dist/$IPA")
           echo "ipa=dist/$IPA" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=$IPA" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
           ls -lh "dist/$IPA"
 
       - name: Create / update GitHub Release
@@ -109,4 +110,67 @@ jobs:
             gh release create "$TAG" "$IPA" \
               --title "$NAME $TAG" \
               --generate-notes
+          fi
+
+      - name: Update SideStore / ESign apps.json
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.package.outputs.ver }}
+          IPA_NAME: ${{ steps.package.outputs.ipa_name }}
+          IPA_SIZE: ${{ steps.package.outputs.size }}
+          REPO: ${{ github.repository }}
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout main
+          git pull --ff-only origin main
+
+          python3 - <<'PY'
+          import datetime, json, os
+
+          path = "apps.json"
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          ipa_name = os.environ["IPA_NAME"]
+          size = int(os.environ["IPA_SIZE"])
+          repo = os.environ["REPO"]
+          build_num = os.environ["BUILD_NUM"]
+          now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          dl_url = f"https://github.com/{repo}/releases/download/{tag}/{ipa_name}"
+          desc = f"iMusic {tag} 版本更新，优化体验并持续完善功能。"
+
+          app = data["apps"][0]
+          app["version"] = ver
+          app["versionDate"] = now_iso
+          app["versionDescription"] = desc
+          app["downloadURL"] = dl_url
+          app["size"] = size
+
+          versions = [v for v in app.get("versions", []) if v.get("version") != ver]
+          versions.insert(0, {
+              "version": ver,
+              "buildVersion": str(build_num),
+              "date": now_iso,
+              "localizedDescription": desc,
+              "downloadURL": dl_url,
+              "size": size,
+              "minOSVersion": "17.0"
+          })
+          app["versions"] = versions[:15]
+
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet apps.json; then
+            git add apps.json
+            git commit -m "chore(release): update apps.json for ${TAG} [skip ci]"
+            git push origin main
           fi

@@ -1,0 +1,47 @@
+{
+  "name": "iMusic 官方更新源",
+  "identifier": "com.huanggd.imusic.source",
+  "subtitle": "iMusic（落雪音源原生 iOS 播放器）官方订阅源",
+  "description": "订阅后可在 SideStore、轻松签（ESign）、全能签、Feather 中一键获取 iMusic 最新版本更新。",
+  "iconURL": "https://raw.githubusercontent.com/huang-GD/imusic/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
+  "tintColor": "#FA2D48",
+  "website": "https://github.com/huang-GD/imusic",
+  "featuredApps": [
+    "com.huanggd.imusic"
+  ],
+  "apps": [
+    {
+      "name": "iMusic",
+      "bundleIdentifier": "com.huanggd.imusic",
+      "developerName": "huang-GD",
+      "subtitle": "原生 SwiftUI 落雪音源音乐播放器",
+      "localizedDescription": "轻量纯原生 iOS 音乐播放器，内置 JavaScriptCore 落雪自定义音源沙箱，支持网易云 / QQ 音乐 / 酷我 / 酷狗搜索与各大榜单、纯本地听歌画像与智能随机漫游、后台锁屏与车载实时歌词、离线无损缓存、外部歌单导入与歌词海报生成。",
+      "iconURL": "https://raw.githubusercontent.com/huang-GD/imusic/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
+      "tintColor": "#FA2D48",
+      "category": "entertainment",
+      "version": "1.1.0",
+      "versionDate": "2026-12-31T09:10:00Z",
+      "versionDescription": "v1.1.0：全新晴空冰晶图标、全能 5 键 C 位底栏与完整独立播放页、发现页四大平台排行榜、资料库与离线整合、30 天听歌热力图、外部歌单导入、锁屏/车载实时歌词、切歌淡入淡出、歌词海报生成、日志最新置顶及 120Hz 滚动性能优化。",
+      "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.1.0/iMusic-1.1.0.ipa",
+      "size": 2530768,
+      "versions": [
+        {
+          "version": "1.1.0",
+          "buildVersion": "2",
+          "date": "2026-12-31T09:10:00Z",
+          "localizedDescription": "v1.1.0：全新晴空冰晶图标、全能 5 键 C 位底栏与完整独立播放页、发现页四大平台排行榜、资料库与离线整合、30 天听歌热力图、外部歌单导入、锁屏/车载实时歌词、切歌淡入淡出、歌词海报生成、日志最新置顶及 120Hz 滚动性能优化。",
+          "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.1.0/iMusic-1.1.0.ipa",
+          "size": 2530768,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSPhotoLibraryAddUsageDescription": "用于将你生成的精美歌词海报卡片保存到系统相册。"
+        }
+      }
+    }
+  ],
+  "news": []
+}
