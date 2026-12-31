@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/huang-GD/imusic/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
       "tintColor": "#FA2D48",
       "category": "entertainment",
-      "version": "1.1.0",
-      "versionDate": "2026-12-31T09:10:00Z",
-      "versionDescription": "v1.1.0：全新晴空冰晶图标、全能 5 键 C 位底栏与完整独立播放页、发现页四大平台排行榜、资料库与离线整合、30 天听歌热力图、外部歌单导入、锁屏/车载实时歌词、切歌淡入淡出、歌词海报生成、日志最新置顶及 120Hz 滚动性能优化。",
-      "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.1.0/iMusic-1.1.0.ipa",
-      "size": 2530768,
+      "version": "1.2.0",
+      "versionDate": "2026-12-31T09:21:39Z",
+      "versionDescription": "iMusic v1.2.0 版本更新，优化体验并持续完善功能。",
+      "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.2.0/iMusic-1.2.0.ipa",
+      "size": 2625712,
       "versions": [
+        {
+          "version": "1.2.0",
+          "buildVersion": "1",
+          "date": "2026-12-31T09:21:39Z",
+          "localizedDescription": "iMusic v1.2.0 版本更新，优化体验并持续完善功能。",
+          "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.2.0/iMusic-1.2.0.ipa",
+          "size": 2625712,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.1.0",
           "buildVersion": "2",
