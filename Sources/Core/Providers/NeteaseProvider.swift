@@ -4,8 +4,33 @@ struct NeteaseProvider: MusicProvider {
   let platform: MusicPlatform = .wy
 
   func search(keyword: String, page: Int, limit: Int) async throws -> [Song] {
+    let result = try await cloudSearch(keyword: keyword, type: 1, page: page, limit: limit)
+    if result["songCount"] as? Int == 0 { return [] }
+    guard let rows = result["songs"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
+    return parseSongs(rows)
+  }
+
+  func searchArtists(keyword: String) async throws -> [Artist] {
+    let result = try await cloudSearch(keyword: keyword, type: 100, page: 1, limit: 10)
+    if result["artistCount"] as? Int == 0 { return [] }
+    guard let rows = result["artists"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
+    return Artist.parse(rows, platform: .wy)
+  }
+
+  func topSongs(for artist: Artist) async throws -> [Song] {
+    guard artist.platform == platform, let id = artist.platformID, Int(id) != nil,
+          let url = URL(string: "https://music.163.com/api/artist/\(id)") else { return [] }
+    var request = URLRequest(url: url, timeoutInterval: 10)
+    request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+    let data = try await searchData(for: request)
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let rows = root["hotSongs"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
+    return artist.tracks(in: parseSongs(rows))
+  }
+
+  private func cloudSearch(keyword: String, type: Int, page: Int, limit: Int) async throws -> [String: Any] {
     let offset = max(0, (page - 1) * limit)
-    guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc") else { return [] }
+    guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc") else { throw URLError(.badURL) }
 
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
@@ -14,17 +39,18 @@ struct NeteaseProvider: MusicProvider {
     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
     req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
-    let encodedKeyword = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-    let bodyStr = "s=\(encodedKeyword)&type=1&offset=\(offset)&limit=\(limit)&total=true"
+    let encodedKeyword = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? keyword
+    let bodyStr = "s=\(encodedKeyword)&type=\(type)&offset=\(offset)&limit=\(limit)&total=true"
     req.httpBody = Data(bodyStr.utf8)
 
-    let (data, _) = try await URLSession.shared.data(for: req)
+    let data = try await searchData(for: req)
     guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let result = root["result"] as? [String: Any],
-          let rawSongs = result["songs"] as? [[String: Any]] else {
-      return []
-    }
+          (root["code"] as? Int ?? 200) == 200,
+          let result = root["result"] as? [String: Any] else { throw URLError(.cannotParseResponse) }
+    return result
+  }
 
+  private func parseSongs(_ rawSongs: [[String: Any]]) -> [Song] {
     return rawSongs.compactMap { item -> Song? in
       guard let idNum = item["id"] else { return nil }
       let songmid = String(describing: idNum)
@@ -66,7 +92,8 @@ struct NeteaseProvider: MusicProvider {
         duration: duration,
         coverURL: coverURL,
         publishYear: publishYear,
-        qualities: qualities
+        qualities: qualities,
+        credits: Artist.parse(artistsArr, platform: .wy)
       )
     }
   }

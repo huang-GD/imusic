@@ -4,19 +4,19 @@ struct KugouProvider: MusicProvider {
   let platform: MusicPlatform = .kg
 
   func search(keyword: String, page: Int, limit: Int) async throws -> [Song] {
-    let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+    let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? keyword
     let urlStr = "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=\(encoded)&page=\(page)&pagesize=\(limit)&showtype=1"
-    guard let url = URL(string: urlStr) else { return [] }
+    guard let url = URL(string: urlStr) else { throw URLError(.badURL) }
 
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
-    let (data, _) = try await URLSession.shared.data(for: req)
+    let data = try await searchData(for: req)
     guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let dataDict = root["data"] as? [String: Any],
           let infoList = dataDict["info"] as? [[String: Any]] else {
-      return []
+      throw URLError(.cannotParseResponse)
     }
 
     return infoList.compactMap { item -> Song? in
@@ -54,7 +54,8 @@ struct KugouProvider: MusicProvider {
         publishYear: nil,
         hash: hash128,
         qualityHashes: qualityHashes,
-        qualities: qualities
+        qualities: qualities,
+        credits: Artist.fromText(artist, platform: .kg, soloID: item["singerid"])
       )
     }
   }

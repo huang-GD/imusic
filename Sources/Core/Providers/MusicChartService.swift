@@ -51,7 +51,7 @@ actor MusicChartService {
       songs = try await fetchKugouChart(rankId: chart.chartId)
     }
     let enriched = songs.map { SongMetadataClassifier.enrich($0) }
-    cache[chart.id] = CacheEntry(songs: enriched, fetchedAt: Date())
+    if !enriched.isEmpty { cache[chart.id] = CacheEntry(songs: enriched, fetchedAt: Date()) }
     return enriched
   }
 
@@ -101,7 +101,8 @@ actor MusicChartService {
         duration: dtMs / 1000.0,
         coverURL: cover,
         publishYear: publishYear,
-        qualities: ["128k", "320k", "flac"]
+        qualities: ["128k", "320k", "flac"],
+        credits: Artist.parse(ar, platform: .wy)
       )
     }
     return (title, songs)
@@ -164,7 +165,8 @@ actor MusicChartService {
         coverURL: cover,
         publishYear: publishYear,
         strMediaMid: mediaMid,
-        qualities: ["128k", "320k", "flac"]
+        qualities: ["128k", "320k", "flac"],
+        credits: Artist.parse(singers, platform: .tx)
       )
     }
   }

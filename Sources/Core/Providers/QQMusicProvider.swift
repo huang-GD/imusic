@@ -33,14 +33,16 @@ struct QQMusicProvider: MusicProvider {
     req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
     req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-    let (data, _) = try await URLSession.shared.data(for: req)
+    let data = try await searchData(for: req)
     guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          (root["code"] as? Int ?? 0) == 0,
           let reqDict = root["req"] as? [String: Any],
+          (reqDict["code"] as? Int ?? 0) == 0,
           let dataDict = reqDict["data"] as? [String: Any],
           let bodyDict = dataDict["body"] as? [String: Any],
           let songDict = bodyDict["song"] as? [String: Any],
           let list = songDict["list"] as? [[String: Any]] else {
-      return []
+      throw URLError(.cannotParseResponse)
     }
 
     return list.compactMap { item -> Song? in
@@ -83,7 +85,8 @@ struct QQMusicProvider: MusicProvider {
         coverURL: coverURL,
         publishYear: publishYear,
         strMediaMid: mediaMid,
-        qualities: qualities
+        qualities: qualities,
+        credits: Artist.parse(singers, platform: .tx)
       )
     }
   }

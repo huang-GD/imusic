@@ -1,6 +1,6 @@
 import Foundation
 
-enum RoamChannel: String, CaseIterable, Identifiable, Sendable {
+enum RoamChannel: String, CaseIterable, Identifiable, Codable, Sendable {
   case comprehensive
   case favoriteArtists
   case goldenEra
@@ -56,7 +56,7 @@ enum SmartShuffleEngine {
 
   /// Deduplicate identical tracks across Netease / QQ / Kuwo / Kugou using normalized title+artist key.
   /// Prefers entries that have cover artwork and higher quality options.
-  static func deduplicate(_ songs: [Song]) -> [Song] {
+  static func deduplicate(_ songs: [Song], priority: (Song) -> Int = { _ in 0 }) -> [Song] {
     var bestByKey: [String: Song] = [:]
     var order: [String] = []
 
@@ -64,9 +64,11 @@ enum SmartShuffleEngine {
       let key = song.normalizedTrackKey
       guard !key.isEmpty else { continue }
       if let existing = bestByKey[key] {
-        if qualityRank(song) > qualityRank(existing) {
-          bestByKey[key] = song
-        }
+        let better = (priority(song), qualityRank(song)) > (priority(existing), qualityRank(existing))
+        var best = better ? song : existing
+        best.chartRank = [song.chartRank, existing.chartRank].compactMap { $0 }.min()
+        if song.artistHit == true || existing.artistHit == true { best.artistHit = true }
+        bestByKey[key] = best
       } else {
         bestByKey[key] = song
         order.append(key)

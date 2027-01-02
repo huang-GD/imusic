@@ -57,6 +57,7 @@ struct SongRowView: View {
   @EnvironmentObject private var downloadManager: DownloadManager
   @EnvironmentObject private var sourceManager: LXSourceManager
   @EnvironmentObject private var tasteProfile: TasteProfileStore
+  @EnvironmentObject private var player: AudioPlayerManager
 
   var body: some View {
     HStack(spacing: 12) {
@@ -115,6 +116,7 @@ struct SongRowView: View {
           let liked = libraryStore.toggleFavorite(song)
           if liked {
             tasteProfile.recordPositiveSignal(song: song, weightSeconds: 240)
+            player.notifySongLiked(song)
           }
         } label: {
           Image(systemName: libraryStore.isFavorite(song) ? "heart.fill" : "heart")

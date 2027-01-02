@@ -1,11 +1,6 @@
 import Foundation
 
-/// Soda-Music-style multi-channel collaborative filtering recommendation engine:
-/// Channel 1 (50%): Item-to-Item (`simiSong`) + Playlist CF (`simiPlaylist` -> real curated human playlists)
-/// Channel 2 (25%): High-playcount curated genre/era playlists (`top/playlist`)
-/// Channel 3 (15%): Related/favorite artist top tracks
-/// Channel 4 (10%): Live charts exploration
-/// Plus strict original-track noise filtering (removes DJ / Cover / 0.8x / Speedup / Karaoke junk).
+/// Collect independent sources concurrently. Rank only after combining duplicates.
 actor SodaRoamService {
   static let shared = SodaRoamService()
 
@@ -16,7 +11,7 @@ actor SodaRoamService {
   private static let noiseKeywords: [String] = [
     "dj版", "dj ", " dj", "伴奏", "纯伴奏", "翻唱", "cover", "0.8x", "0.9x", "1.1x", "1.2x",
     "加速版", "降调", "升调", "串烧", "铃声", "remix", "卡点", "喊麦", "教学", "纯念白",
-    "live版伴奏", "和声伴奏", "消音", "变调", "女生版翻唱", "男生版翻唱", "抖音热播版", "完整dj"
+    "live版伴奏", "和声伴奏", "消音", "变调", "女生版翻唱", "男生版翻唱", "抖音热播版", "完整dj", "变速", "慢速版", "加快版", "减速版", "sped up", "slowed", "karaoke", "原唱："
   ]
 
   /// Filter out low-quality covers, DJ remixes, speed-ups, and karaoke tracks.
@@ -37,63 +32,58 @@ actor SodaRoamService {
     return true
   }
 
-  /// Build a rich, Soda-Music-grade curated roaming pool (~55 clean original tracks).
-  func buildRoamPool(
-    channel: RoamChannel,
-    seedSongs: [Song],
-    topArtists: [String],
-    topGenres: [String],
-    topEra: MusicEra?,
-    recentTrackKeys: Set<String>
-  ) async -> [Song] {
-    var collected: [Song] = []
-
-    // 1. Collaborative Filtering from seed songs (50% weight — highest quality!)
-    let validSeeds = Array(seedSongs.shuffled().prefix(3))
-    if !validSeeds.isEmpty && channel != .freshExplore {
-      for seed in validSeeds {
-        let cfTracks = await fetchSimilarTracks(for: seed, includePlaylistCF: true)
-        collected.append(contentsOf: cfTracks)
-      }
-    }
-
-    // 2. Curated high-playcount human playlists by genre / era tag (replaces noisy keyword search!)
+  func buildRoamPool(channel: RoamChannel, seedSongs: [Song], topArtists: [String],
+                     topGenres: [String], topEra: MusicEra?, page: Int) async -> [Song] {
     let categories = mapToCuratedCategories(channel: channel, genres: topGenres, era: topEra)
-    for cat in categories.prefix(2) {
-      let curated = await fetchCuratedCategoryPlaylistSongs(category: cat)
-      collected.append(contentsOf: curated)
+    let category = categories[page % categories.count]
+    let charts = MusicChart.featured.filter {
+      $0.name.contains(channel == .freshExplore ? "新歌" : "热歌") || $0.id == "kg_8888"
     }
-
-    // 3. Favorite artist / related artist clean tracks (especially for Favorite Artists channel)
-    if channel == .favoriteArtists || collected.count < 25 {
-      let artistTargets = Array(topArtists.shuffled().prefix(2))
-      for artist in artistTargets {
-        if let found = try? await netease.search(keyword: artist, page: Int.random(in: 1...2), limit: 16) {
-          let exactArtist = found.filter {
-            $0.artist.localizedCaseInsensitiveContains(artist) && Self.isCleanOriginalTrack($0)
+    return await withTaskGroup(of: [Song].self) { group in
+      if !charts.isEmpty {
+        let chart = charts[page % charts.count]
+        group.addTask {
+          let tracks = (try? await MusicChartService.shared.fetchSongs(for: chart)) ?? []
+          return tracks.enumerated().map { index, track in
+            var song = track
+            song.chartRank = index + 1
+            return song
           }
-          collected.append(contentsOf: exactArtist.prefix(8))
         }
       }
+      group.addTask {
+        await self.fetchCuratedCategoryPlaylistSongs(category: category, page: page)
+      }
+      if !seedSongs.isEmpty && channel != .freshExplore {
+        let seed = seedSongs[page % seedSongs.count]
+        group.addTask { await self.fetchSimilarTracks(for: seed, includePlaylistCF: page % 3 == 2) }
+      }
+      if !topArtists.isEmpty {
+        let name = topArtists[page % topArtists.count]
+        let credit = seedSongs.flatMap(\.artists).first {
+          $0.platform == .wy && $0.platformID != nil && $0.name == name
+        }
+        if let credit {
+          group.addTask {
+            let hits = (try? await NeteaseProvider().topSongs(for: credit)) ?? []
+            return hits.map { track in
+              var song = track
+              song.artistHit = true
+              return song
+            }
+          }
+        }
+        group.addTask {
+          let songs = try? await NeteaseProvider().search(
+            keyword: name, page: 1 + (page / topArtists.count) % 12, limit: 20
+          )
+          return (songs ?? []).filter { credit?.includes($0) ?? $0.primaryArtists.contains(name) }
+        }
+      }
+      var collected: [Song] = []
+      for await songs in group { collected += songs }
+      return collected
     }
-
-    // 4. 10% live chart exploration so feed always feels alive & current
-    if let randomChart = MusicChart.featured.randomElement(),
-       let chartSongs = try? await MusicChartService.shared.fetchSongs(for: randomChart) {
-      collected.append(contentsOf: chartSongs.filter { Self.isCleanOriginalTrack($0) }.shuffled().prefix(10))
-    }
-
-    // Clean, enrich, deduplicate, and prioritize unplayed tracks
-    let cleaned = collected
-      .filter { Self.isCleanOriginalTrack($0) }
-      .map { SongMetadataClassifier.enrich($0) }
-    let deduped = await MainActor.run {
-      SmartShuffleEngine.deduplicate(cleaned)
-    }
-
-    let unplayed = deduped.filter { !recentTrackKeys.contains($0.normalizedTrackKey) }.shuffled()
-    let played = deduped.filter { recentTrackKeys.contains($0.normalizedTrackKey) }.shuffled()
-    return Array((unplayed + played).prefix(60))
   }
 
   /// Real-time Soda-style seed expansion: called when user completes (>=75%) or likes a song.
@@ -106,9 +96,9 @@ actor SodaRoamService {
     result.append(contentsOf: simiSongs)
 
     // 2. Playlist-based Collaborative Filtering: songs from high-playcount playlists containing this seed
-    if includePlaylistCF {
+    if includePlaylistCF && !Task.isCancelled {
       let playlistIDs = await fetchSimiPlaylistIDs(wySongId: wyId)
-      for pid in playlistIDs.prefix(2) {
+      for pid in playlistIDs.prefix(1) where !Task.isCancelled {
         if let detail = try? await MusicChartService.shared.fetchNeteasePlaylistOrChart(id: pid, limit: 40) {
           let filtered = detail.songs
             .filter { $0.normalizedTrackKey != seed.normalizedTrackKey && Self.isCleanOriginalTrack($0) }
@@ -133,7 +123,7 @@ actor SodaRoamService {
 
     let query = "\(song.name) \(song.primaryArtists.first ?? "")"
     guard let matches = try? await netease.search(keyword: query, page: 1, limit: 5),
-          let best = matches.first(where: { $0.normalizedTrackKey == key }) ?? matches.first else {
+          let best = matches.first(where: { $0.normalizedTrackKey == key }) else {
       return nil
     }
     mappedNeteaseIDCache[key] = best.songmid
@@ -174,9 +164,9 @@ actor SodaRoamService {
     return sorted.compactMap { $0["id"].map { String(describing: $0) } }
   }
 
-  private func fetchCuratedCategoryPlaylistSongs(category: String) async -> [Song] {
-    let encodedCat = category.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? category
-    let offset = Int.random(in: 0...4) * 8
+  private func fetchCuratedCategoryPlaylistSongs(category: String, page: Int) async -> [Song] {
+    let encodedCat = category.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? category
+    let offset = (page % 30) * 10
     guard let url = URL(string: "https://music.163.com/api/playlist/list?cat=\(encodedCat)&order=hot&limit=10&offset=\(offset)") else {
       return []
     }
@@ -190,9 +180,9 @@ actor SodaRoamService {
           let playlists = root["playlists"] as? [[String: Any]] else {
       return []
     }
-    let pickedIDs = playlists.shuffled().prefix(2).compactMap { $0["id"].map { String(describing: $0) } }
+    let pickedIDs = playlists.prefix(1).compactMap { $0["id"].map { String(describing: $0) } }
     var out: [Song] = []
-    for pid in pickedIDs {
+    for pid in pickedIDs where !Task.isCancelled {
       if let detail = try? await MusicChartService.shared.fetchNeteasePlaylistOrChart(id: pid, limit: 35) {
         out.append(contentsOf: detail.songs.filter { Self.isCleanOriginalTrack($0) }.shuffled().prefix(12))
       }
@@ -256,7 +246,8 @@ actor SodaRoamService {
       duration: dtMs > 1000 ? dtMs / 1000.0 : dtMs,
       coverURL: cover,
       publishYear: publishYear,
-      qualities: ["128k", "320k", "flac"]
+      qualities: ["128k", "320k", "flac"],
+      credits: Artist.parse(ar, platform: .wy)
     )
   }
 }

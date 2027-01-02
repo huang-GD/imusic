@@ -9,6 +9,8 @@ struct RoamView: View {
 
   @State private var selectedChannel: RoamChannel = .comprehensive
   @State private var isRefreshing = false
+  @State private var refreshTask: Task<Void, Never>?
+  @State private var startTask: Task<Void, Never>?
   @State private var songForPlaylist: Song?
 
   private let columns = [
@@ -37,9 +39,10 @@ struct RoamView: View {
 
             HStack(spacing: 10) {
               Button {
-                Task {
-                  await player.startSmartRoaming(channel: selectedChannel)
-                  onOpenPlayer()
+                startTask?.cancel()
+                let channel = selectedChannel
+                startTask = Task {
+                  if await player.startSmartRoaming(channel: channel) { onOpenPlayer() }
                 }
               } label: {
                 Label("立即开启漫游", systemImage: "play.fill")
@@ -103,6 +106,8 @@ struct RoamView: View {
               )
               .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
               .onTapGesture {
+                startTask?.cancel()
+                player.cancelPendingStart()
                 selectedChannel = channel
                 loadCandidates()
               }
@@ -128,7 +133,7 @@ struct RoamView: View {
               Image(systemName: "sparkles")
                 .font(.title2)
                 .foregroundStyle(.secondary)
-              Text("点击上方「立即开启漫游」或「换一批」拉取推荐曲目")
+              Text("暂未获取到新歌，请检查网络或点「换一批」重试")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
@@ -143,8 +148,7 @@ struct RoamView: View {
                   song: song,
                   isPlayingCurrent: player.currentSong?.id == song.id,
                   onPlay: {
-                    player.playMode = .smartShuffle
-                    player.play(song: song, in: player.roamPreviewSongs, reason: "✦ \(selectedChannel.title)", roaming: true)
+                    player.playPreview(song, channel: selectedChannel)
                     onOpenPlayer()
                   },
                   onAddToPlaylist: {
@@ -182,10 +186,13 @@ struct RoamView: View {
   }
 
   private func loadCandidates() {
-    guard !isRefreshing else { return }
+    refreshTask?.cancel()
+    let channel = selectedChannel
     isRefreshing = true
-    Task {
-      await player.refreshRoamCandidates(channel: selectedChannel)
+    refreshTask = Task {
+      guard !Task.isCancelled else { return }
+      await player.refreshRoamCandidates(channel: channel)
+      guard !Task.isCancelled, channel == selectedChannel else { return }
       isRefreshing = false
     }
   }

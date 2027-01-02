@@ -175,7 +175,13 @@ struct NowPlayingView: View {
               HStack(spacing: 8) {
                 badge((player.currentQuality ?? .flac).badgeTitle, bg: Color.white.opacity(0.14), fg: .white)
 
-                if player.playMode == .repeatOne {
+                if player.waitingForNext {
+                  badge("正在补充漫游歌曲…", bg: IMusicPalette.accent.opacity(0.32), fg: .white)
+                } else if player.needsRoamRetry {
+                  Button { player.playNext() } label: {
+                    badge("补歌失败 · 点此重试", bg: IMusicPalette.accent.opacity(0.32), fg: .white)
+                  }
+                } else if player.playMode == .repeatOne {
                   badge("单曲循环中", bg: IMusicPalette.accent.opacity(0.32), fg: Color(red: 1, green: 0.85, blue: 0.88))
                 } else if let reason = player.currentRecommendReason {
                   badge(reason, bg: IMusicPalette.accent.opacity(0.28), fg: Color(red: 1, green: 0.89, blue: 0.91))
@@ -196,7 +202,7 @@ struct NowPlayingView: View {
               Button {
                 player.togglePlayMode()
               } label: {
-                Image(systemName: player.playMode == .repeatOne ? "repeat.1" : "shuffle")
+                Image(systemName: player.playMode == .repeatOne ? "repeat.1" : (player.queueArtist == nil ? "shuffle" : "repeat"))
                   .font(.system(size: 18, weight: .semibold))
                   .foregroundStyle(player.playMode == .repeatOne ? IMusicPalette.accent : .white)
                   .frame(width: 40, height: 40)
@@ -284,7 +290,7 @@ struct NowPlayingView: View {
               Button {
                 player.togglePlayMode()
               } label: {
-                Text(player.playMode == .repeatOne ? "单曲循环 · 点此切智能随机" : "✦ 智能随机 · 点此切单曲循环")
+                Text(player.modeDescription)
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(player.playMode == .repeatOne ? Color(red: 1, green: 0.82, blue: 0.85) : .white.opacity(0.88))
                   .padding(.horizontal, 12)
@@ -595,7 +601,7 @@ private struct PlayQueueSheet: View {
   var body: some View {
     NavigationStack {
       List {
-        Section("当前播放池 (\(player.queue.count) 首 · 智能随机按品味抽选)") {
+        Section("当前播放池 (\(player.queue.count) 首)") {
           ForEach(player.queue) { song in
             HStack(spacing: 10) {
               ArtworkView(urlString: song.coverURL, title: song.name, size: 40, cornerRadius: 7)
@@ -625,7 +631,7 @@ private struct PlayQueueSheet: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-              player.play(song: song, in: player.queue)
+              player.playQueued(song)
             }
             .swipeActions(edge: .trailing) {
               Button(role: .destructive) {

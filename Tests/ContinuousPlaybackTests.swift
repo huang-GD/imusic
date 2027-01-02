@@ -1,0 +1,283 @@
+import XCTest
+@testable import iMusic
+
+private struct FixtureProvider: MusicProvider {
+  let platform: MusicPlatform
+  var songs: [Song] = []
+  var artists: [Artist] = []
+  var hot: [Song] = []
+  var fails = false
+
+  func search(keyword: String, page: Int, limit: Int) async throws -> [Song] {
+    if fails { throw URLError(.timedOut) }
+    return songs
+  }
+
+  func searchArtists(keyword: String) async throws -> [Artist] { artists }
+  func topSongs(for artist: Artist) async throws -> [Song] { hot }
+  func fetchLyric(for song: Song) async throws -> (lyric: String, tlyric: String?) { ("", nil) }
+}
+
+/// Deliberately ignores cancellation to simulate a late provider response.
+@MainActor
+private final class ResponseGate {
+  private var continuation: CheckedContinuation<Void, Never>?
+  private var finished = false
+
+  func wait() async {
+    guard !finished else { return }
+    await withCheckedContinuation { continuation = $0 }
+  }
+
+  func waitForRequest() async {
+    for _ in 0..<1000 {
+      if continuation != nil { return }
+      await Task.yield()
+    }
+    XCTFail("Expected a pending request")
+  }
+
+  func finish() {
+    finished = true
+    continuation?.resume()
+    continuation = nil
+  }
+}
+
+final class ContinuousPlaybackTests: XCTestCase {
+  private func song(_ n: Int, platform: MusicPlatform = .wy) -> Song {
+    Song(platform: platform, songmid: String(n), name: "曲目\(n)", artist: "歌手\(n)", duration: 200)
+  }
+
+  @MainActor
+  private func makePlayer(at directory: URL) -> AudioPlayerManager {
+    let key = "imusic.player.playMode"
+    let old = UserDefaults.standard.string(forKey: key)
+    addTeardownBlock { UserDefaults.standard.set(old, forKey: key) }
+    return AudioPlayerManager(sourceManager: LXSourceManager(directory: directory),
+                       searchService: MusicSearchService(providers: [:]),
+                       libraryStore: LibraryStore(directory: directory),
+                       downloadManager: DownloadManager(directory: directory),
+                       tasteProfile: TasteProfileStore(directory: directory),
+                       directory: directory, registerSystemControls: false)
+  }
+
+  private func temporaryDirectory() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    addTeardownBlock { try FileManager.default.removeItem(at: url) }
+    return url
+  }
+
+  @MainActor
+  func testManualAndEndAdvanceBeyondFirstSixtyWithoutPreloadDelay() async throws {
+    let player = makePlayer(at: try temporaryDirectory())
+    let first = (0..<60).map { song($0) }
+    var requests = 0
+    let session = RoamSession(channel: .comprehensive, excluded: [], initial: first) { _, _ in
+      requests += 1
+      return (40..<110).map { self.song($0, platform: .tx) }
+    }
+    player.startRoam(session, song: first[0], reason: "test")
+    var heard = Set([first[0].normalizedTrackKey])
+    for step in 1...85 {
+      if step == 53 {
+        XCTAssertEqual(session.pending.count, 7)
+        await session.refillIfNeeded()?.value
+      }
+      if step.isMultiple(of: 3) {
+        let reserved = try XCTUnwrap(player.nextSelection()?.song)
+        XCTAssertEqual(player.nextSelection()?.song.id, reserved.id)
+        if step.isMultiple(of: 6) { session.release() }
+      }
+      let expected = session.reserved
+      player.playNext(manualTrigger: step.isMultiple(of: 2))
+      let current = try XCTUnwrap(player.currentSong)
+      if let expected { XCTAssertEqual(current.id, expected.id) }
+      XCTAssertTrue(heard.insert(current.normalizedTrackKey).inserted)
+      XCTAssertFalse(player.queue.contains { $0.normalizedTrackKey == current.normalizedTrackKey })
+    }
+    XCTAssertEqual(requests, 1)
+    XCTAssertEqual(heard.count, 86)
+    XCTAssertGreaterThanOrEqual(heard.subtracting(first.map(\.normalizedTrackKey)).count, 26)
+  }
+
+  @MainActor
+  func testEmptyDuplicateRetryAndConcurrentNext() async throws {
+    let player = makePlayer(at: try temporaryDirectory())
+    let current = song(0)
+    var requests = 0
+    let session = RoamSession(channel: .goldenEra, excluded: [], initial: [current]) { page, _ in
+      requests += 1
+      if page == 0 { return [] }
+      if page == 1 { return [self.song(0, platform: .tx)] }
+      return (1...10).map { self.song($0) }
+    }
+    player.startRoam(session, song: current, reason: "test")
+    player.playNext()
+    player.playNext(manualTrigger: false)
+    await session.refillIfNeeded()?.value
+    XCTAssertEqual(requests, 2)
+    XCTAssertTrue(player.queue.isEmpty)
+    XCTAssertEqual(player.currentSong?.id, current.id)
+    XCTAssertTrue(player.needsRoamRetry)
+    player.playNext()
+    player.playNext()
+    await session.refillIfNeeded()?.value
+    XCTAssertEqual(requests, 3)
+    XCTAssertFalse(player.needsRoamRetry)
+    XCTAssertEqual(player.queue.count, 9)
+    XCTAssertNotEqual(player.currentSong?.id, current.id)
+  }
+
+  @MainActor
+  func testOldRefillCannotWriteIntoReplacementOrPlaylist() async throws {
+    let player = makePlayer(at: try temporaryDirectory())
+    let gate = ResponseGate()
+    let old = RoamSession(channel: .favoriteArtists, excluded: []) { _, _ in
+      await gate.wait()
+      return [self.song(9)]
+    }
+    player.startRoam(old, song: song(0), reason: "test")
+    let task = old.refillIfNeeded()
+    await gate.waitForRequest()
+    let replacement = RoamSession(channel: .freshExplore, excluded: [], initial: [song(2)]) { _, _ in
+      await Task.yield()
+      return [self.song(10)]
+    }
+    player.startRoam(replacement, song: song(1), reason: "test")
+    let second = replacement.refillIfNeeded()
+    gate.finish()
+    await task?.value
+    XCTAssertFalse(player.queue.contains { $0.id == self.song(9).id })
+    player.play(song: song(3), in: [song(3), song(4)])
+    await second?.value
+    XCTAssertEqual(player.queue.map(\.id), [song(3).id, song(4).id])
+    player.playNext()
+    XCTAssertEqual(player.currentSong?.id, song(4).id)
+  }
+
+  @MainActor
+  func testLegacySnapshotWithoutSourceOrCredits() throws {
+    let dir = try temporaryDirectory()
+    let old = song(12)
+    let row = try JSONSerialization.jsonObject(with: JSONEncoder().encode(old))
+    let data = try JSONSerialization.data(withJSONObject: ["song": row, "queue": [row]])
+    try data.write(to: dir.appendingPathComponent("last_playback_snapshot.json"))
+    let player = makePlayer(at: dir)
+    XCTAssertEqual(player.currentSong?.id, old.id)
+    XCTAssertNil(player.queueArtist)
+    XCTAssertEqual(player.queue.map(\.id), [old.id])
+  }
+
+  @MainActor
+  func testRankPreferenceSkipAndCrossPlatformMerge() throws {
+    let profile = TasteProfileStore(directory: try temporaryDirectory())
+    let liked = Song(platform: .wy, songmid: "x", name: "样本", artist: "甲", duration: 200, genreTags: ["民谣"])
+    let skipped = song(1)
+    profile.recordListening(song: liked, listenedSeconds: 195, duration: 200)
+    profile.recordListening(song: skipped, listenedSeconds: 0.5, duration: 200, manualSkip: true)
+    let taste = RoamTaste(profile: profile, favorites: [skipped, song(2)], history: [skipped, liked])
+    XCTAssertEqual(taste.seeds.map(\.id), [liked.id, song(2).id])
+    XCTAssertTrue(taste.recent.contains(song(1, platform: .tx).normalizedTrackKey))
+    XCTAssertLessThan(profile.songAffinity(for: skipped.id), 0)
+    let score: (Song) -> Double = {
+      taste.score($0, channel: .comprehensive, current: nil, intent: .init())
+    }
+    let match = Song(platform: .wy, songmid: "a", name: "甲曲", artist: "甲")
+    let genre = Song(platform: .wy, songmid: "b", name: "乙曲", artist: "乙", genreTags: ["民谣"])
+    XCTAssertGreaterThan(score(match), score(song(3)))
+    XCTAssertGreaterThan(score(genre), score(song(3)))
+    XCTAssertGreaterThan(score(song(2)), score(song(3)))
+    XCTAssertLessThan(score(skipped), score(song(3)))
+    var hot = match
+    hot.chartRank = 1
+    var lower = match
+    lower.chartRank = 55
+    XCTAssertGreaterThan(score(hot), score(lower))
+    XCTAssertGreaterThan(score(lower), score(match))
+    let copy = Song(platform: .tx, songmid: "b", name: "甲曲 (Live)", artist: "甲", coverURL: "fixture")
+    let merged = SmartShuffleEngine.deduplicate([hot, copy])
+    XCTAssertEqual(merged.map(\.id), [copy.id])
+    XCTAssertEqual(merged.first?.chartRank, 1)
+    let bag = RoamSession(channel: .comprehensive, excluded: taste.recent,
+                          initial: [skipped, liked, match, song(3), song(4), song(5)]) { _, _ in [] }
+    XCTAssertEqual(bag.pending.count, 4)
+    XCTAssertEqual(bag.reserve(using: score, random: { 0.11 })?.id, match.id)
+  }
+
+  @MainActor
+  func testJaySearchToArtistPageQueueAndSnapshot() async throws {
+    let jay = Artist(platform: .wy, platformID: "100", name: "周杰伦")
+    let other = Artist(platform: .wy, platformID: "101", name: jay.name)
+    let similar = Artist(platform: .wy, platformID: "102", name: "小周杰伦")
+    let partner = Artist(platform: .wy, platformID: "103", name: "合作者")
+    let solo = Song(platform: .wy, songmid: "1", name: "晴天", artist: jay.name, credits: [jay])
+    let wrong = Song(platform: .wy, songmid: "2", name: "晴天", artist: other.name, credits: [other])
+    let duet = Song(platform: .wy, songmid: "3", name: "合作曲", artist: "合作者 / 周杰伦", credits: [partner, jay])
+    let titleOnly = Song(platform: .wy, songmid: "4", name: jay.name, artist: partner.name, credits: [partner])
+    let provider = FixtureProvider(platform: .wy, songs: [wrong, solo, duet, titleOnly],
+                                   artists: [similar, jay, other], hot: [wrong, solo])
+    let service = MusicSearchService(providers: [.wy: provider, .tx: FixtureProvider(platform: .tx, fails: true)])
+    let result = await service.discover(keyword: "周杰伦", platform: nil)
+    XCTAssertTrue(result.hadFailure)
+    XCTAssertEqual(result.songs.count, 4)
+    XCTAssertEqual(result.artists.map(\.id), [jay.id, other.id, similar.id])
+    let selected = try XCTUnwrap(result.artists.first)
+    let page = await service.artistPage(selected, known: result.songs)
+    XCTAssertFalse(page.hadFailure)
+    XCTAssertEqual(page.songs.map(\.id), [solo.id, duet.id])
+    let dir = try temporaryDirectory()
+    let player = makePlayer(at: dir)
+    player.play(song: titleOnly, in: [titleOnly, wrong])
+    player.playArtist(selected, song: solo, in: page.songs)
+    player.playPrevious()
+    XCTAssertEqual(player.currentSong?.id, solo.id)
+    XCTAssertEqual(player.nextSelection()?.song.id, duet.id)
+    player.playNext(manualTrigger: false)
+    XCTAssertEqual(player.currentSong?.id, duet.id)
+    player.playNext()
+    XCTAssertEqual(player.currentSong?.id, solo.id)
+    player.playMode = .repeatOne
+    player.playNext(manualTrigger: false)
+    XCTAssertEqual(player.currentSong?.id, solo.id)
+    player.playNext()
+    XCTAssertEqual(player.currentSong?.id, duet.id)
+    player.playMode = .smartShuffle
+    player.removeFromQueue(solo)
+    player.playNext()
+    XCTAssertEqual(player.currentSong?.id, duet.id)
+    let restored = makePlayer(at: dir)
+    XCTAssertEqual(restored.queueArtist?.id, selected.id)
+    XCTAssertEqual(restored.nextSelection()?.song.id, duet.id)
+  }
+
+  @MainActor
+  func testFallbackNameAndFailureEmptyAndObsoleteRequests() async throws {
+    let named = Artist(platform: .kw, platformID: nil, name: "周杰伦")
+    XCTAssertTrue(named.includes(Song(platform: .kw, songmid: "1", name: "合唱", artist: "甲 / 周杰伦")))
+    XCTAssertFalse(named.includes(Song(platform: .kw, songmid: "2", name: "周杰伦", artist: "小周杰伦")))
+    XCTAssertFalse(named.includes(Song(platform: .tx, songmid: "3", name: "同名", artist: "周杰伦")))
+    let service = MusicSearchService(providers: [.kw: FixtureProvider(platform: .kw),
+                                                 .tx: FixtureProvider(platform: .tx, fails: true)])
+    let state = DiscoveryState()
+    await state.run { await service.discover(keyword: "失败", platform: .tx) }.value
+    XCTAssertTrue(state.result?.hadFailure == true)
+    let gate = ResponseGate()
+    let old = state.run {
+      await gate.wait()
+      return DiscoveryResult(artists: [named])
+    }
+    await gate.waitForRequest()
+    await state.run { await service.discover(keyword: "空", platform: .kw) }.value
+    gate.finish()
+    await old.value
+    XCTAssertFalse(try XCTUnwrap(state.result).hadFailure)
+    XCTAssertTrue(state.result?.artists.isEmpty == true)
+    let cleared = state.run { DiscoveryResult(artists: [named]) }
+    state.clear()
+    await cleared.value
+    XCTAssertNil(state.result)
+    XCTAssertFalse(state.loading)
+  }
+}

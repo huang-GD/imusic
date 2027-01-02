@@ -11,6 +11,17 @@ struct ListeningEvent: Codable, Sendable {
   let completionRatio: Double
   let isRepeatPlay: Bool
   let timestamp: Date
+  var trackKey: String?
+  var positiveSignal: Bool?
+
+  var key: String {
+    trackKey ?? Song(platform: .wy, songmid: songId, name: songName,
+                     artist: artists.joined(separator: " / ")).normalizedTrackKey
+  }
+
+  var quickSkip: Bool {
+    !isRepeatPlay && listenedSeconds <= 15 && completionRatio < 0.4
+  }
 }
 
 struct TasteMetricItem: Identifiable, Sendable {
@@ -79,11 +90,13 @@ final class TasteProfileStore: ObservableObject {
     song: Song,
     listenedSeconds: TimeInterval,
     duration: TimeInterval,
-    isRepeatPlay: Bool = false
+    isRepeatPlay: Bool = false,
+    manualSkip: Bool = false
   ) {
-    guard listenedSeconds >= 3 else { return }
+    guard manualSkip || listenedSeconds >= 3 else { return }
     let enriched = SongMetadataClassifier.enrich(song)
-    let effectiveDuration = max(duration, song.duration, listenedSeconds, 1)
+    let effectiveDuration = manualSkip && duration <= 1 && song.duration <= 1
+      ? max(180, listenedSeconds) : max(duration, song.duration, listenedSeconds, 1)
     let ratio = min(1.0, max(0.0, listenedSeconds / effectiveDuration))
 
     let event = ListeningEvent(
@@ -96,7 +109,8 @@ final class TasteProfileStore: ObservableObject {
       songDuration: effectiveDuration,
       completionRatio: ratio,
       isRepeatPlay: isRepeatPlay,
-      timestamp: Date()
+      timestamp: Date(),
+      trackKey: enriched.normalizedTrackKey
     )
 
     events.append(event)
@@ -120,7 +134,9 @@ final class TasteProfileStore: ObservableObject {
       songDuration: max(enriched.duration, weightSeconds, 180),
       completionRatio: 1.0,
       isRepeatPlay: false,
-      timestamp: Date()
+      timestamp: Date(),
+      trackKey: enriched.normalizedTrackKey,
+      positiveSignal: true
     )
     events.append(event)
     save()
@@ -166,7 +182,7 @@ final class TasteProfileStore: ObservableObject {
 
       // Positive reward for long dwell & completion; negative penalty for quick skips.
       var baseWeight: Double
-      if ev.completionRatio >= 0.80 || ev.listenedSeconds >= 120 {
+      if ev.completionRatio >= 0.75 || ev.listenedSeconds >= 120 {
         baseWeight = 3.0 + min(ev.listenedSeconds / 60.0, 5.0) * 0.5
       } else if ev.completionRatio >= 0.40 || ev.listenedSeconds >= 45 {
         baseWeight = 1.2 + (ev.listenedSeconds / 60.0) * 0.3
