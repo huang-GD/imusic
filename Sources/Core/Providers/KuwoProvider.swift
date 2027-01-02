@@ -26,7 +26,7 @@ struct KuwoProvider: MusicProvider {
       guard !rid.isEmpty else { return nil }
 
       let name = decodeHTML((item["SONGNAME"] as? String) ?? (item["NAME"] as? String) ?? "未知歌曲")
-      let artist = decodeHTML((item["ARTIST"] as? String) ?? "未知歌手").replacingOccurrences(of: "&", with: " / ")
+      let artist = decodeHTML((item["ARTIST"] as? String) ?? "未知歌手")
       let albumName = decodeHTML((item["ALBUM"] as? String) ?? "")
       let albumId = item["ALBUMID"].map { String(describing: $0) }
       let duration = Double((item["DURATION"] as? String) ?? "") ?? (item["DURATION"] as? Double) ?? 0

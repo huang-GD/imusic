@@ -190,7 +190,7 @@ actor MusicChartService {
       guard let ridVal = item["id"] else { return nil }
       let rid = String(describing: ridVal)
       let name = (item["name"] as? String) ?? "未知歌曲"
-      let artist = ((item["artist"] as? String) ?? "未知歌手").replacingOccurrences(of: "&", with: " / ")
+      let artist = (item["artist"] as? String) ?? "未知歌手"
       let album = (item["album"] as? String) ?? ""
       let duration = Double((item["duration"] as? String) ?? "") ?? (item["duration"] as? Double) ?? 0
       var cover = (item["pic"] as? String) ?? (item["albumpic"] as? String)

@@ -43,7 +43,7 @@ final class AudioPlayerManager: ObservableObject {
 
   // Upgrade to AVQueuePlayer so the upcoming track can be pre-buffered (~1/3 / 90s)
   // in hardware ahead of time for instant zero-stall track skipping.
-  private let player = AVQueuePlayer()
+  private let player: AVQueuePlayer
   private let sourceManager: LXSourceManager
   private let searchService: MusicSearchService
   private let libraryStore: LibraryStore
@@ -51,15 +51,17 @@ final class AudioPlayerManager: ObservableObject {
   private let tasteProfile: TasteProfileStore
 
   private struct PreparedNextTrack {
-    let song: Song
+    let track: PlaybackTrack
     let reason: String
-    let quality: AudioQuality
-    let isOffline: Bool
-    let playerItem: AVPlayerItem
-    var lyrics: [LyricLine]
-    var coverImage: UIImage?
+    var lyrics: [LyricLine]?
   }
 
+  private let output: any PlaybackOutput
+  private static let maxAttempts = 3
+  private var failedKeys = Set<String>()
+  private var deferredEnd: UUID?
+  private(set) var advanceTask: Task<Void, Never>?
+  private var itemObservation: NSKeyValueObservation?
   private var preparedNext: PreparedNextTrack?
   private var preloadTask: Task<Void, Never>?
   private var roam: RoamSession?
@@ -78,7 +80,7 @@ final class AudioPlayerManager: ObservableObject {
   private var lastTickDate: Date?
   private var artworkCache: [String: UIImage] = [:]
   private var lastSyncedLyricAt: Date = .distantPast
-  private var loadTask: Task<Void, Never>?
+  private(set) var loadTask: Task<Void, Never>?
   private var fadeTask: Task<Void, Never>?
   private var fadeGeneration: Int = 0
   private var hasLoadedCurrentItem = false
@@ -112,13 +114,17 @@ final class AudioPlayerManager: ObservableObject {
     downloadManager: DownloadManager,
     tasteProfile: TasteProfileStore,
     directory: URL? = nil,
-    registerSystemControls: Bool = true
+    registerSystemControls: Bool = true,
+    output: (any PlaybackOutput)? = nil
   ) {
     self.sourceManager = sourceManager
     self.searchService = searchService
     self.libraryStore = libraryStore
     self.downloadManager = downloadManager
     self.tasteProfile = tasteProfile
+    let player = AVQueuePlayer()
+    self.player = player
+    self.output = output ?? QueuePlaybackOutput(player: player, downloads: downloadManager, source: sourceManager)
 
     self.player.actionAtItemEnd = .none
     self.player.automaticallyWaitsToMinimizeStalling = true
@@ -191,10 +197,11 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   private func replaceQueue(_ songs: [Song], artist: Artist? = nil, session: RoamSession? = nil) {
-    cancelPendingStart()
+    abandonStart()
     cancelPreload()
     roam?.cancel()
-    waitingForNext = false
+    stopAdvancing()
+    failedKeys.removeAll()
     flushListeningSession(isRepeat: false)
     if roam != nil || session != nil || queueArtist != nil || artist != nil {
       playHistoryStack.removeAll()
@@ -206,17 +213,8 @@ final class AudioPlayerManager: ObservableObject {
     session?.onRefill = { [weak self, weak session] in
       guard let self, let session, self.roam === session else { return }
       self.queue = session.pending
-      self.savePlaybackSnapshot()
-      if self.waitingForNext {
-        self.waitingForNext = false
-        if session.pending.isEmpty {
-          self.needsRoamRetry = true
-          self.showBanner("未获取到新的漫游歌曲，请检查网络后点「下一首」重试")
-        } else {
-          self.statusBanner = nil
-          self.advance()
-        }
-      } else if self.preloadedSongID == nil && self.hasLoadedCurrentItem {
+      if self.hasLoadedCurrentItem { self.savePlaybackSnapshot() }
+      if !self.waitingForNext && !self.needsRoamRetry && self.preloadTask == nil && self.preparedNext == nil && self.hasLoadedCurrentItem {
         self.schedulePreloadUpcoming()
       }
     }
@@ -224,17 +222,17 @@ final class AudioPlayerManager: ObservableObject {
 
   private func changeTrack(to raw: Song, reason: String?, prepared: PreparedNextTrack? = nil,
                            rememberPrevious: Bool = true) {
-    cancelPendingStart()
-    waitingForNext = false
+    abandonStart()
+    stopAdvancing()
     needsRoamRetry = false
     flushListeningSession(isRepeat: false)
     loadTask?.cancel()
     fadeTask?.cancel()
     fadeGeneration += 1
     isLoadingTrack = false
-    if prepared != nil { preparedNext = nil }
+    itemObservation = nil
     cancelPreload()
-    if rememberPrevious, let previous = currentSong, previous.id != raw.id {
+    if rememberPrevious, hasLoadedCurrentItem, let previous = currentSong, previous.id != raw.id {
       playHistoryStack.append(previous)
       if playHistoryStack.count > 50 { playHistoryStack.removeFirst() }
     }
@@ -242,30 +240,20 @@ final class AudioPlayerManager: ObservableObject {
     trackID = UUID()
     currentSong = song
     currentRecommendReason = reason ?? song.recommendReason
-    currentQuality = prepared?.quality
-    isPlayingOffline = prepared?.isOffline ?? false
+    currentQuality = prepared?.track.quality
+    isPlayingOffline = prepared?.track.isOffline ?? false
     lyrics = prepared?.lyrics ?? []
     progress.currentLyricIndex = 0
     progress.currentTime = 0
     progress.duration = song.duration
     accumulatedListenSeconds = 0
     lastTickDate = nil
-    hasLoadedCurrentItem = prepared != nil
+    hasLoadedCurrentItem = false
     feedbackRecorded = false
-    recordPlayedKey(song.normalizedTrackKey)
-    if let roam {
-      roam.consume(song)
-      queue = roam.pending
-      roam.refillIfNeeded()
-    }
-    savePlaybackSnapshot()
-    if prepared != nil {
-      activateAudioSession()
-      player.advanceToNextItem()
-      libraryStore.recordPlayed(song)
-      resumeWithOptionalFade()
-      schedulePreloadUpcoming()
+    if let prepared {
+      finishActivation(prepared.track, loadMetadata: prepared.lyrics == nil)
     } else {
+      failedKeys.removeAll()
       player.pause()
       player.removeAllItems()
       isPlaying = false
@@ -277,12 +265,18 @@ final class AudioPlayerManager: ObservableObject {
     updateNowPlayingInfo(includeArtwork: true)
   }
 
+  func pausePlayback() {
+    abandonStart()
+    stopAdvancing()
+    pauseWithOptionalFade()
+  }
+
   func togglePlayPause() {
-    if waitingForNext && !isPlaying { return }
-    if isPlaying {
-      waitingForNext = false
-      pauseWithOptionalFade()
-    } else if needsRoamRetry {
+    if waitingForNext || pendingStart != nil || isPlaying {
+      pausePlayback()
+      return
+    }
+    if needsRoamRetry {
       playNext()
     } else if let song = currentSong {
       if hasLoadedCurrentItem && player.currentItem != nil {
@@ -314,60 +308,126 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   func playNext(manualTrigger: Bool = true) {
-    if !manualTrigger && playMode == .repeatOne, currentSong != nil {
-      waitingForNext = false
-      flushListeningSession(isRepeat: true)
-      feedbackRecorded = false
-      seek(to: 0)
-      resumeWithOptionalFade()
-      return
-    }
     if !manualTrigger {
+      if playMode == .repeatOne, currentSong != nil {
+        flushListeningSession(isRepeat: true)
+        feedbackRecorded = false
+        seek(to: 0)
+        resumeWithOptionalFade()
+        return
+      }
       player.pause()
       isPlaying = false
       lastTickDate = nil
       updateNowPlayingInfo(includeArtwork: false)
-      if pendingStart != nil { return }
+      if pendingStart != nil {
+        deferredEnd = trackID
+        return
+      }
     }
     guard !waitingForNext else { return }
-    cancelPendingStart()
+    if !hasLoadedCurrentItem, !needsRoamRetry, let currentSong, roam != nil {
+      // A direct pick can still be resolving when the user skips it.
+      reject(currentSong)
+    }
+    loadTask?.cancel()
+    isLoadingTrack = false
+    abandonStart()
+    if needsRoamRetry {
+      failedKeys.removeAll()
+      needsRoamRetry = false
+    }
     flushListeningSession(isRepeat: false, manualSkip: manualTrigger)
     advance()
   }
 
+  private func reject(_ song: Song) {
+    failedKeys.insert(song.normalizedTrackKey)
+    roam?.release()
+  }
+
+  private func stopAdvancing() {
+    advanceTask?.cancel()
+    advanceTask = nil
+    waitingForNext = false
+  }
+
   private func advance() {
-    if let prepared = preparedNext, player.items().dropFirst().first === prepared.playerItem,
-       prepared.playerItem.status != .failed,
-       roam == nil || roam?.reserved?.id == prepared.song.id,
-       queueArtist?.includes(prepared.song) != false {
-      changeTrack(to: prepared.song, reason: prepared.reason, prepared: prepared)
+    // A resolver which has not yet enqueued an item must not insert it after
+    // the foreground handoff. Keep its reservation for the foreground attempt.
+    preloadTask?.cancel()
+    preloadTask = nil
+    if let prepared = preparedNext {
+      let song = prepared.track.song
+      if (roam == nil || roam?.reserved?.id == song.id),
+         queueArtist?.includes(song) != false,
+         output.activate(prepared.track, queued: true) {
+        preparedNext = nil
+        changeTrack(to: song, reason: prepared.reason, prepared: prepared)
+        return
+      }
+      cancelPreload()
+      reject(song)
+    }
+    if roam == nil && queueArtist == nil {
+      if let pick = nextSelection() {
+        changeTrack(to: pick.song, reason: pick.reason)
+      } else {
+        let token = trackID
+        Task {
+          guard token == trackID, pendingStart == nil else { return }
+          await startSmartRoaming()
+        }
+      }
       return
     }
-    if let pick = nextSelection() {
-      changeTrack(to: pick.song, reason: pick.reason)
-    } else if let roam {
-      needsRoamRetry = false
-      waitingForNext = true
-      showBanner("正在补充漫游歌曲…")
-      roam.refillIfNeeded()
-    } else if queueArtist != nil {
-      showBanner("该歌手队列中没有下一首")
-    } else {
-      let token = trackID
-      Task {
-        guard token == trackID, pendingStart == nil else { return }
-        await startSmartRoaming()
+
+    let token = trackID
+    waitingForNext = true
+    let refill = roam?.pending.isEmpty == true ? roam?.refillIfNeeded() : nil
+    advanceTask = Task { [weak self] in
+      guard let self, self.isCurrent(token) else { return }
+      defer { if self.isCurrent(token) { self.waitingForNext = false } }
+      await refill?.value
+      guard self.isCurrent(token) else { return }
+      if let next = await self.resolveNext(token: token, preload: false) {
+        self.changeTrack(to: next.track.song, reason: next.reason, prepared: next)
+      } else if self.isCurrent(token) {
+        self.needsRoamRetry = true
+        let message = self.failedKeys.isEmpty ? "没有可用的新歌" : "下一首加载失败"
+        self.showBanner("\(message)，请检查网络和音源后点「下一首」重试")
       }
     }
+  }
+
+  private func isCurrent(_ token: UUID) -> Bool {
+    !Task.isCancelled && trackID == token
+  }
+
+  /// Resolve and insert/activate in the same bounded loop. Failed tracks stay
+  /// out of this attempt, but remain available for an explicit retry.
+  private func resolveNext(token: UUID, preload: Bool) async -> PreparedNextTrack? {
+    let scoped = roam != nil || queueArtist != nil
+    let session = roam
+    while isCurrent(token), failedKeys.count < Self.maxAttempts, let pick = nextSelection() {
+      let resolved = try? await output.resolve(pick.song)
+      guard isCurrent(token), roam === session else { return nil }
+      if let resolved, (preload ? output.enqueue(resolved) : output.activate(resolved, queued: false)) {
+        return PreparedNextTrack(track: resolved, reason: pick.reason)
+      }
+      reject(pick.song)
+      if !scoped { break }
+    }
+    return nil
   }
 
   /// Both the delayed preloader and immediate next/remote/end requests use this policy.
   func nextSelection() -> SmartShuffleEngine.Selection? {
     if let roam {
-      return roamSelection(roam)
+      return roamSelection(roam, avoiding: failedKeys)
     }
     if let artist = queueArtist {
-      guard let song = artist.next(in: queue, after: currentSong) else { return nil }
+      guard let song = artist.next(in: queue, after: currentSong, avoiding: failedKeys) else { return nil }
       return .init(song: song, reason: "✦ \(artist.name) · 歌手主页")
     }
     var candidates = queue
@@ -382,8 +442,8 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   func playPrevious() {
-    cancelPendingStart()
-    waitingForNext = false
+    abandonStart()
+    stopAdvancing()
     if progress.currentTime <= 5, let previous = playHistoryStack.popLast() {
       changeTrack(to: previous, reason: "✦ 上一首歌曲", rememberPrevious: false)
     } else {
@@ -396,10 +456,12 @@ final class AudioPlayerManager: ObservableObject {
     RoamTaste(profile: tasteProfile, favorites: libraryStore.favorites, history: libraryStore.recentHistory)
   }
 
-  private func roamSelection(_ session: RoamSession) -> SmartShuffleEngine.Selection? {
+  private func roamSelection(_ session: RoamSession, avoiding blocked: Set<String>) -> SmartShuffleEngine.Selection? {
     let preferences = taste
     let intent = roam === session ? sessionIntent : SmartShuffleEngine.SessionIntent()
-    guard let song = session.reserve(using: {
+    var unavailable = blocked
+    if let currentSong, hasLoadedCurrentItem || session !== roam { unavailable.insert(currentSong.normalizedTrackKey) }
+    guard let song = session.reserve(avoiding: unavailable, using: {
       preferences.score($0, channel: session.channel, current: currentSong, intent: intent)
     }) else { return nil }
     let label = song.chartRank.map { " · 榜单第 \($0) 名" } ?? (song.artistHit == true ? " · 歌手热门" : "")
@@ -414,16 +476,16 @@ final class AudioPlayerManager: ObservableObject {
       guard let self else { return [] }
       let preferences = self.taste
       let era = self.tasteProfile.summary.eraDistribution.max { $0.ratio < $1.ratio }?.era
+      let platforms = Set(self.sourceManager.status.supportedPlatforms)
       var songs = await SodaRoamService.shared.buildRoamPool(
         channel: channel, seedSongs: preferences.seeds, topArtists: preferences.artists,
-        topGenres: preferences.genres, topEra: era, page: page
+        topGenres: preferences.genres, topEra: era, page: page, platforms: platforms
       )
       guard !Task.isCancelled else { return [] }
       func eligible(_ song: Song) -> Bool {
         SodaRoamService.isCleanOriginalTrack(song) && !excluded.contains(song.normalizedTrackKey)
       }
       songs = songs.filter(eligible)
-      let platforms = Set(self.sourceManager.status.supportedPlatforms)
       let downloads = self.downloadManager.downloadedIDs
       func priority(_ song: Song) -> Int {
         if downloads.contains(song.id) { return 2 }
@@ -466,50 +528,88 @@ final class AudioPlayerManager: ObservableObject {
     let enriched = SongMetadataClassifier.enrich(song)
     enriched.primaryArtists.forEach { sessionIntent.likedArtists.insert($0) }
     enriched.genreTags.forEach { sessionIntent.likedGenres[$0, default: 0] += 2 }
-    if roam != nil {
-      cancelPreload()
+    if roam != nil && !waitingForNext {
       schedulePreloadUpcoming()
     }
   }
 
-  func cancelPendingStart() {
+  private func abandonStart() {
+    deferredEnd = nil
     pendingStart?.cancel()
     pendingStart = nil
   }
 
+  func cancelPendingStart() {
+    let resumeEnd = deferredEnd == trackID
+    abandonStart()
+    if resumeEnd { playNext(manualTrigger: false) }
+  }
+
   @discardableResult
   func startSmartRoaming(channel: RoamChannel = .comprehensive) async -> Bool {
+    await beginRoam(makeSession(channel))
+  }
+
+  /// The original queue retains ownership until a replacement can actually
+  /// start. An end notification belongs to the original track, even if a
+  /// second channel request supersedes the first one.
+  func beginRoam(_ session: RoamSession, selected: Song? = nil) async -> Bool {
     guard !Task.isCancelled else { return false }
-    cancelPendingStart()
-    waitingForNext = false
-    let session = makeSession(channel)
+    pendingStart?.cancel()
+    if waitingForNext { deferredEnd = trackID }
+    stopAdvancing()
     pendingStart = session
-    showBanner("正在按「\(channel.title)」匹配歌曲…")
-    await session.refillIfNeeded()?.value
-    guard pendingStart === session else { return false }
-    pendingStart = nil
-    guard !Task.isCancelled else { return false }
-    guard let pick = roamSelection(session) else {
-      showBanner("没有获取到新歌，请检查网络或换个频道重试")
-      return false
+    let token = trackID
+    showBanner("正在按「\(session.channel.title)」匹配歌曲…")
+    defer {
+      if pendingStart === session { cancelPendingStart() }
     }
-    startRoam(session, song: pick.song, reason: pick.reason)
-    return true
+    return await withTaskCancellationHandler {
+      await resolveStart(session, selected: selected, token: token)
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        guard let self, self.pendingStart === session else { return }
+        self.cancelPendingStart()
+      }
+    }
   }
 
-  func playPreview(_ song: Song, channel: RoamChannel) {
-    guard preview?.channel == channel, roamPreviewSongs.contains(where: { $0.id == song.id }) else { return }
+  private func resolveStart(_ session: RoamSession, selected: Song?, token: UUID) async -> Bool {
+    if selected == nil { await session.refillIfNeeded()?.value }
+    guard isCurrent(token), pendingStart === session else { return false }
+    var failed = Set<String>()
+    var requested = selected.map { SmartShuffleEngine.Selection(song: $0, reason: "✦ \(session.channel.title)") }
+    while failed.count < Self.maxAttempts,
+          let pick = requested ?? roamSelection(session, avoiding: failed) {
+      requested = nil
+      let resolved = try? await output.resolve(pick.song)
+      guard isCurrent(token), pendingStart === session else { return false }
+      if let resolved, output.activate(resolved, queued: false) {
+        pendingStart = nil
+        deferredEnd = nil
+        replaceQueue(session.pending, session: session)
+        playMode = .smartShuffle
+        let prepared = PreparedNextTrack(track: resolved, reason: pick.reason)
+        changeTrack(to: pick.song, reason: pick.reason, prepared: prepared, rememberPrevious: false)
+        return true
+      }
+      failed.insert(pick.song.normalizedTrackKey)
+      session.release()
+    }
+    showBanner(failed.isEmpty ? "没有获取到新歌，请检查网络或换个频道重试" : "漫游歌曲无法播放，请检查音源后重试")
+    return false
+  }
+
+  func playPreview(_ song: Song, channel: RoamChannel) async -> Bool {
+    guard preview?.channel == channel,
+          let selected = roamPreviewSongs.first(where: { $0.id == song.id }) else { return false }
     let session = makeSession(channel, initial: roamPreviewSongs, page: previewPage)
-    startRoam(session, song: song, reason: "✦ \(channel.title)")
-  }
-
-  func startRoam(_ session: RoamSession, song: Song, reason: String) {
-    replaceQueue(session.pending, session: session)
-    playMode = .smartShuffle
-    changeTrack(to: song, reason: reason, rememberPrevious: false)
+    return await beginRoam(session, selected: selected)
   }
 
   func removeFromQueue(_ song: Song) {
+    let resume = waitingForNext
+    stopAdvancing()
     cancelPreload()
     if let roam {
       roam.consume(song)
@@ -519,7 +619,7 @@ final class AudioPlayerManager: ObservableObject {
       queue.removeAll { $0.id == song.id }
     }
     playHistoryStack.removeAll { $0.id == song.id }
-    schedulePreloadUpcoming()
+    if resume { advance() } else { schedulePreloadUpcoming() }
     savePlaybackSnapshot()
   }
 
@@ -539,85 +639,38 @@ final class AudioPlayerManager: ObservableObject {
     roam?.release()
     preloadTask?.cancel()
     preloadTask = nil
-    if let oldNext = preparedNext {
-      if player.items().contains(where: { $0 === oldNext.playerItem }) {
-        player.remove(oldNext.playerItem)
-      }
-      preparedNext = nil
-    }
+    if let preparedNext { output.discard(preparedNext.track) }
+    preparedNext = nil
     preloadedSongID = nil
   }
 
-  private func schedulePreloadUpcoming() {
+  @discardableResult
+  func schedulePreloadUpcoming(delay: UInt64 = 2_500_000_000) -> Task<Void, Never>? {
+    guard !waitingForNext else { return nil }
     cancelPreload()
-    guard currentSong != nil, hasLoadedCurrentItem, playMode != .repeatOne else { return }
-
-    preloadTask = Task { [weak self] in
-      // Wait 2.5s after track start so current song gets full initial bandwidth first
-      try? await Task.sleep(nanoseconds: 2_500_000_000)
-      guard !Task.isCancelled, let self = self else { return }
-
-      await self.preloadNextTrackInBackground()
-    }
-  }
-
-  private func preloadNextTrackInBackground() async {
+    guard currentSong != nil, hasLoadedCurrentItem, playMode != .repeatOne else { return nil }
     let token = trackID
-    guard let pick = nextSelection() else { return }
-    let nextSong = pick.song
-    guard preparedNext?.song.id != nextSong.id else { return }
-
-    // Resolve local offline file or LX source URL
-    let resolvedURL: URL
-    let resolvedQuality: AudioQuality
-    let isOffline: Bool
-
-    if let localURL = downloadManager.localFileURL(for: nextSong) {
-      resolvedURL = localURL
-      resolvedQuality = downloadManager.downloadedQuality(for: nextSong) ?? .flac
-      isOffline = true
-    } else {
-      guard sourceManager.status.isReady else { return }
-      guard let res = try? await sourceManager.resolvePlayableURL(for: nextSong) else { return }
-      resolvedURL = res.url
-      resolvedQuality = res.quality
-      isOffline = false
+    let task = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: delay)
+      guard let self, self.isCurrent(token) else { return }
+      defer { if self.isCurrent(token) { self.preloadTask = nil } }
+      guard let prepared = await self.resolveNext(token: token, preload: true),
+            self.isCurrent(token) else { return }
+      // Own the inserted item immediately, even while metadata is in flight.
+      self.preparedNext = prepared
+      let song = prepared.track.song
+      self.preloadedSongID = song.id
+      async let lines = self.fetchParsedLyrics(for: song)
+      if let url = song.coverURL, !url.isEmpty,
+         let cover = await ArtworkImageCache.shared.loadImage(from: url, targetPixelSize: 512) {
+        self.artworkCache[url] = cover
+      }
+      let parsed = await lines
+      guard self.isCurrent(token), self.preparedNext?.track.song.id == song.id else { return }
+      self.preparedNext?.lyrics = parsed
     }
-
-    guard !Task.isCancelled, trackID == token else { return }
-
-    // Configure AVPlayerItem to buffer ~1/3 of the song (approx 90 seconds) ahead of time
-    let targetBufferSec = max(45.0, min(110.0, (nextSong.duration > 30 ? nextSong.duration / 3.0 : 90.0)))
-    let nextItem = AVPlayerItem(url: resolvedURL)
-    nextItem.preferredForwardBufferDuration = targetBufferSec
-    nextItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
-
-    // Concurrently pre-fetch lyrics & artwork for the upcoming track so switching is 100% instant
-    async let lyricTask: [LyricLine] = fetchParsedLyrics(for: nextSong)
-    async let coverTask: UIImage? = {
-      guard let str = nextSong.coverURL, !str.isEmpty else { return nil }
-      return await ArtworkImageCache.shared.loadImage(from: str, targetPixelSize: 512)
-    }()
-
-    let (prefetchedLyrics, prefetchedCover) = await (lyricTask, coverTask)
-    guard !Task.isCancelled, trackID == token, let item = player.currentItem,
-          player.canInsert(nextItem, after: item) else { return }
-    player.insert(nextItem, after: item)
-
-    if let str = nextSong.coverURL, let img = prefetchedCover {
-      artworkCache[str] = img
-    }
-
-    preparedNext = PreparedNextTrack(
-      song: nextSong,
-      reason: pick.reason,
-      quality: resolvedQuality,
-      isOffline: isOffline,
-      playerItem: nextItem,
-      lyrics: prefetchedLyrics,
-      coverImage: prefetchedCover
-    )
-    preloadedSongID = nextSong.id
+    preloadTask = task
+    return task
   }
 
   // MARK: - Atomic Smooth Audio Fade (Prevents CarPlay / Bluetooth Race Conditions)
@@ -688,54 +741,79 @@ final class AudioPlayerManager: ObservableObject {
   // MARK: - Internal Playback Preparation
 
   private func prepareAndStartPlayback(song: Song) async {
-    guard !Task.isCancelled else { return }
     let token = trackID
+    guard isCurrent(token) else { return }
     isLoadingTrack = true
-    defer { if trackID == token && !Task.isCancelled { isLoadingTrack = false } }
-
-    Task { [weak self] in
-      await self?.loadLyricsAndArtwork(for: song, token: token)
-    }
-
-    if let localURL = downloadManager.localFileURL(for: song) {
-      guard !Task.isCancelled else { return }
-      isPlayingOffline = true
-      currentQuality = downloadManager.downloadedQuality(for: song) ?? .flac
-      startPlayer(with: localURL)
-      return
-    }
-
-    isPlayingOffline = false
-    guard sourceManager.status.isReady else {
-      isPlaying = false
-      if !waitingForNext { showBanner("请先在「设置」页导入并启用落雪 .js 自定义音源") }
-      return
-    }
-
+    defer { if isCurrent(token) { isLoadingTrack = false } }
     do {
-      let resolved = try await sourceManager.resolvePlayableURL(for: song)
-      guard !Task.isCancelled else { return }
-      currentQuality = resolved.quality
-      savePlaybackSnapshot()
-      startPlayer(with: resolved.url)
+      let resolved = try await output.resolve(song)
+      guard isCurrent(token) else { return }
+      guard output.activate(resolved, queued: false) else { throw URLError(.cannotDecodeContentData) }
+      finishActivation(resolved, loadMetadata: true)
     } catch {
-      guard !Task.isCancelled else { return }
-      isPlaying = false
-      showBanner("播放失败：\(error.localizedDescription)")
+      guard isCurrent(token) else { return }
+      handleLoadFailure(song, message: error.localizedDescription)
     }
   }
 
-  private func startPlayer(with url: URL) {
-    activateAudioSession()
-    player.removeAllItems()
-    let item = AVPlayerItem(url: url)
-    item.preferredForwardBufferDuration = 90.0
-    player.insert(item, after: nil)
+  private func finishActivation(_ track: PlaybackTrack, loadMetadata: Bool) {
+    let token = trackID
+    currentQuality = track.quality
+    isPlayingOffline = track.isOffline
+    if loadMetadata {
+      Task { [weak self] in await self?.loadLyricsAndArtwork(for: track.song, token: token) }
+    }
+    if let item = track.item {
+      itemObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+        Task { @MainActor [weak self] in
+          guard let self, self.trackID == token, item === self.player.currentItem else { return }
+          switch item.status {
+          case .readyToPlay: self.confirmPlayback()
+          case .failed:
+            self.itemObservation = nil
+            self.handleLoadFailure(track.song, message: item.error?.localizedDescription ?? "音频不可用")
+          default: break
+          }
+        }
+      }
+      activateAudioSession()
+      resumeWithOptionalFade()
+    } else {
+      // An output without an AVPlayerItem confirms playback synchronously.
+      isPlaying = true
+      confirmPlayback()
+    }
+  }
+
+  private func confirmPlayback() {
+    guard !hasLoadedCurrentItem, let song = currentSong else { return }
     hasLoadedCurrentItem = true
-    roam?.refillIfNeeded()
-    if let currentSong { libraryStore.recordPlayed(currentSong) }
-    resumeWithOptionalFade()
+    failedKeys.removeAll()
+    recordPlayedKey(song.normalizedTrackKey)
+    libraryStore.recordPlayed(song)
+    if let roam {
+      roam.consume(song)
+      queue = roam.pending
+      roam.refillIfNeeded()
+    }
+    savePlaybackSnapshot()
     schedulePreloadUpcoming()
+  }
+
+  private func handleLoadFailure(_ song: Song, message: String) {
+    isPlaying = false
+    hasLoadedCurrentItem = false
+    guard roam != nil || queueArtist != nil else {
+      showBanner(sourceManager.status.isReady ? "播放失败：\(message)" : "请先在「设置」页启用音源")
+      return
+    }
+    guard !waitingForNext else { return }
+    reject(song)
+    if pendingStart != nil {
+      deferredEnd = trackID
+    } else {
+      advance()
+    }
   }
 
   private func fetchParsedLyrics(for song: Song) async -> [LyricLine] {
@@ -968,7 +1046,8 @@ final class AudioPlayerManager: ObservableObject {
       Task { @MainActor [weak self] in
         guard let self = self else { return }
         if type == .began {
-          self.waitingForNext = false
+          self.abandonStart()
+          self.stopAdvancing()
           self.fadeTask?.cancel()
           self.fadeGeneration += 1
           self.player.pause()
@@ -994,7 +1073,8 @@ final class AudioPlayerManager: ObservableObject {
       if reason == .oldDeviceUnavailable {
         Task { @MainActor [weak self] in
           guard let self = self else { return }
-          self.waitingForNext = false
+          self.abandonStart()
+          self.stopAdvancing()
           self.fadeTask?.cancel()
           self.fadeGeneration += 1
           self.player.pause()
@@ -1021,8 +1101,7 @@ final class AudioPlayerManager: ObservableObject {
     center.pauseCommand.isEnabled = true
     center.pauseCommand.addTarget { [weak self] _ in
       Task { @MainActor [weak self] in
-        guard let self = self, self.isPlaying else { return }
-        self.togglePlayPause()
+        self?.pausePlayback()
       }
       return .success
     }

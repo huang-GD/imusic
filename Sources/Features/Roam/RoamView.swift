@@ -148,8 +148,11 @@ struct RoamView: View {
                   song: song,
                   isPlayingCurrent: player.currentSong?.id == song.id,
                   onPlay: {
-                    player.playPreview(song, channel: selectedChannel)
-                    onOpenPlayer()
+                    startTask?.cancel()
+                    let channel = selectedChannel
+                    startTask = Task {
+                      if await player.playPreview(song, channel: channel) { onOpenPlayer() }
+                    }
                   },
                   onAddToPlaylist: {
                     songForPlaylist = song

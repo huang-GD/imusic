@@ -176,10 +176,10 @@ struct NowPlayingView: View {
                 badge((player.currentQuality ?? .flac).badgeTitle, bg: Color.white.opacity(0.14), fg: .white)
 
                 if player.waitingForNext {
-                  badge("正在补充漫游歌曲…", bg: IMusicPalette.accent.opacity(0.32), fg: .white)
+                  badge("正在准备下一首…", bg: IMusicPalette.accent.opacity(0.32), fg: .white)
                 } else if player.needsRoamRetry {
                   Button { player.playNext() } label: {
-                    badge("补歌失败 · 点此重试", bg: IMusicPalette.accent.opacity(0.32), fg: .white)
+                    badge("无法连播 · 点此重试", bg: IMusicPalette.accent.opacity(0.32), fg: .white)
                   }
                 } else if player.playMode == .repeatOne {
                   badge("单曲循环中", bg: IMusicPalette.accent.opacity(0.32), fg: Color(red: 1, green: 0.85, blue: 0.88))

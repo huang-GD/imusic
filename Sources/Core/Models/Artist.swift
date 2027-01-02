@@ -48,10 +48,16 @@ struct Artist: Identifiable, Hashable, Codable, Sendable {
     return songs.filter { includes($0) && keys.insert($0.normalizedTrackKey).inserted }
   }
 
-  func next(in songs: [Song], after current: Song?) -> Song? {
+  func next(in songs: [Song], after current: Song?, avoiding blocked: Set<String> = []) -> Song? {
     let list = tracks(in: songs)
-    guard let index = list.firstIndex(where: { $0.id == current?.id }) else { return list.first }
-    return list[(index + 1) % list.count]
+    guard !list.isEmpty else { return nil }
+    let index = list.firstIndex(where: { $0.id == current?.id }) ?? -1
+    for offset in 1...list.count {
+      let candidate = list[(index + offset) % list.count]
+      if list.count > 1 && candidate.id == current?.id { continue }
+      if !blocked.contains(candidate.normalizedTrackKey) { return candidate }
+    }
+    return nil
   }
 }
 

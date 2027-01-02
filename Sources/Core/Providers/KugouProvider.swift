@@ -22,7 +22,7 @@ struct KugouProvider: MusicProvider {
     return infoList.compactMap { item -> Song? in
       guard let hash128 = item["hash"] as? String, !hash128.isEmpty else { return nil }
       let name = (item["songname"] as? String) ?? (item["filename"] as? String) ?? "未知歌曲"
-      let artist = ((item["singername"] as? String) ?? "未知歌手").replacingOccurrences(of: "、", with: " / ")
+      let artist = (item["singername"] as? String) ?? "未知歌手"
       let albumName = (item["album_name"] as? String) ?? ""
       let albumId = item["album_id"].map { String(describing: $0) }
       let duration = (item["duration"] as? Double) ?? Double((item["duration"] as? Int) ?? 0)

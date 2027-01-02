@@ -32,10 +32,12 @@ final class RoamSession {
     }
   }
 
-  func reserve(using score: (Song) -> Double, random: () -> Double = { Double.random(in: 0..<1) }) -> Song? {
-    if let reserved { return reserved }
-    guard !pending.isEmpty else { return nil }
-    let ranked = pending.map { ($0, score($0)) }.sorted { $0.1 > $1.1 }
+  func reserve(avoiding blocked: Set<String> = [], using score: (Song) -> Double, random: () -> Double = { Double.random(in: 0..<1) }) -> Song? {
+    if let reserved, !blocked.contains(reserved.normalizedTrackKey) { return reserved }
+    release()
+    let eligible = pending.filter { !blocked.contains($0.normalizedTrackKey) }
+    guard !eligible.isEmpty else { return nil }
+    let ranked = eligible.map { ($0, score($0)) }.sorted { $0.1 > $1.1 }
     let explore = random() < 0.1
     let range = explore ? ranked.count : min(3, ranked.count)
     let draw = random()

@@ -32,22 +32,46 @@ actor SodaRoamService {
     return true
   }
 
-  func buildRoamPool(channel: RoamChannel, seedSongs: [Song], topArtists: [String],
-                     topGenres: [String], topEra: MusicEra?, page: Int) async -> [Song] {
-    let categories = mapToCuratedCategories(channel: channel, genres: topGenres, era: topEra)
-    let category = categories[page % categories.count]
-    let charts = MusicChart.featured.filter {
+  /// Rotate supported hot charts first, then other lists on the same platforms.
+  /// A single-source user still gets a different chart when the first is cached.
+  nonisolated static func rankedChart(
+    channel: RoamChannel, platforms: Set<String>, page: Int,
+    fetch: @Sendable (MusicChart) async throws -> [Song]
+  ) async -> [Song] {
+    let available = MusicChart.featured.filter {
+      platforms.isEmpty || platforms.contains($0.platform.rawValue)
+    }
+    let preferred = available.filter {
       $0.name.contains(channel == .freshExplore ? "新歌" : "热歌") || $0.id == "kg_8888"
     }
+    let rotation = preferred + available.filter { !preferred.contains($0) }
+    guard !rotation.isEmpty else { return [] }
+    let tracks = (try? await fetch(rotation[page % rotation.count])) ?? []
+    return tracks.enumerated().map { index, track in
+      var song = track
+      song.chartRank = index + 1
+      return song
+    }
+  }
+
+  func buildRoamPool(channel: RoamChannel, seedSongs: [Song], topArtists: [String],
+                     topGenres: [String], topEra: MusicEra?, page: Int,
+                     platforms: Set<String>) async -> [Song] {
+    let categories = mapToCuratedCategories(channel: channel, genres: topGenres, era: topEra)
+    let category = categories[page % categories.count]
     return await withTaskGroup(of: [Song].self) { group in
-      if !charts.isEmpty {
-        let chart = charts[page % charts.count]
+      group.addTask {
+        await Self.rankedChart(channel: channel, platforms: platforms, page: page) {
+          try await MusicChartService.shared.fetchSongs(for: $0)
+        }
+      }
+      // A second chart may supply a downloaded copy or popularity metadata.
+      // Merge by track key before filtering unsupported versions in the player.
+      let other = Set(MusicPlatform.allCases.map(\.rawValue)).subtracting(platforms)
+      if !platforms.isEmpty && !other.isEmpty {
         group.addTask {
-          let tracks = (try? await MusicChartService.shared.fetchSongs(for: chart)) ?? []
-          return tracks.enumerated().map { index, track in
-            var song = track
-            song.chartRank = index + 1
-            return song
+          await Self.rankedChart(channel: channel, platforms: other, page: page) {
+            try await MusicChartService.shared.fetchSongs(for: $0)
           }
         }
       }

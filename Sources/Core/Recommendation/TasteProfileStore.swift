@@ -15,8 +15,10 @@ struct ListeningEvent: Codable, Sendable {
   var positiveSignal: Bool?
 
   var key: String {
-    trackKey ?? Song(platform: .wy, songmid: songId, name: songName,
-                     artist: artists.joined(separator: " / ")).normalizedTrackKey
+    // Older multi-credit events stored only the first artist in trackKey.
+    if artists.count <= 1, let trackKey { return trackKey }
+    return Song(platform: .wy, songmid: songId, name: songName,
+                artist: artists.joined(separator: " / ")).normalizedTrackKey
   }
 
   var quickSkip: Bool {
