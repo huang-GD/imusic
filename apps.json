@@ -19,12 +19,21 @@
       "iconURL": "https://raw.githubusercontent.com/huang-GD/imusic/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
       "tintColor": "#FA2D48",
       "category": "entertainment",
-      "version": "1.5.0",
-      "versionDate": "2027-01-02T16:05:17Z",
-      "versionDescription": "iMusic v1.5.0 版本更新，优化体验并持续完善功能。",
-      "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.5.0/iMusic-1.5.0.ipa",
-      "size": 1880840,
+      "version": "1.6.0",
+      "versionDate": "2027-01-02T16:30:43Z",
+      "versionDescription": "iMusic v1.6.0 版本更新，优化体验并持续完善功能。",
+      "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.6.0/iMusic-1.6.0.ipa",
+      "size": 2018907,
       "versions": [
+        {
+          "version": "1.6.0",
+          "buildVersion": "6",
+          "date": "2027-01-02T16:30:43Z",
+          "localizedDescription": "iMusic v1.6.0 版本更新，优化体验并持续完善功能。",
+          "downloadURL": "https://github.com/huang-GD/imusic/releases/download/v1.6.0/iMusic-1.6.0.ipa",
+          "size": 2018907,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.5.0",
           "buildVersion": "5",
