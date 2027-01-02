@@ -9,6 +9,11 @@ struct LXSourceScript: Identifiable, Codable, Hashable, Sendable {
   var homepage: String
   var rawScript: String
   var sourceURL: String?
+  var trackedRepo: String?
+  var autoUpdateEnabled: Bool
+  var contentHash: String?
+  var lastCheckedAt: Date?
+  var lastUpdatedAt: Date?
   let importedAt: Date
 
   init(
@@ -20,6 +25,11 @@ struct LXSourceScript: Identifiable, Codable, Hashable, Sendable {
     homepage: String = "",
     rawScript: String,
     sourceURL: String? = nil,
+    trackedRepo: String? = nil,
+    autoUpdateEnabled: Bool = true,
+    contentHash: String? = nil,
+    lastCheckedAt: Date? = nil,
+    lastUpdatedAt: Date? = nil,
     importedAt: Date = Date()
   ) {
     self.id = id
@@ -30,7 +40,41 @@ struct LXSourceScript: Identifiable, Codable, Hashable, Sendable {
     self.homepage = homepage
     self.rawScript = rawScript
     self.sourceURL = sourceURL
+    self.trackedRepo = trackedRepo
+    self.autoUpdateEnabled = autoUpdateEnabled
+    self.contentHash = contentHash
+    self.lastCheckedAt = lastCheckedAt
+    self.lastUpdatedAt = lastUpdatedAt
     self.importedAt = importedAt
+  }
+
+  /// Backward-compatible decoder so existing `lx_sources.json` files from v1.0~v1.5 upgrade losslessly.
+  enum CodingKeys: String, CodingKey {
+    case id, name, description, version, author, homepage, rawScript, sourceURL
+    case trackedRepo, autoUpdateEnabled, contentHash, lastCheckedAt, lastUpdatedAt, importedAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.id = try c.decode(UUID.self, forKey: .id)
+    self.name = try c.decode(String.self, forKey: .name)
+    self.description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+    self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
+    self.author = try c.decodeIfPresent(String.self, forKey: .author) ?? "Custom"
+    self.homepage = try c.decodeIfPresent(String.self, forKey: .homepage) ?? ""
+    self.rawScript = try c.decode(String.self, forKey: .rawScript)
+    self.sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
+    self.trackedRepo = try c.decodeIfPresent(String.self, forKey: .trackedRepo)
+    self.autoUpdateEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateEnabled) ?? true
+    self.contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash)
+    self.lastCheckedAt = try c.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
+    self.lastUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdatedAt)
+    self.importedAt = try c.decodeIfPresent(Date.self, forKey: .importedAt) ?? Date()
+  }
+
+  var isTrackable: Bool {
+    guard let url = sourceURL, !url.isEmpty else { return false }
+    return url.hasPrefix("http://") || url.hasPrefix("https://")
   }
 
   /// Parse `@name`, `@description`, `@version`, `@author`, `@homepage` from script header comments.

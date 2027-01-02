@@ -10,6 +10,7 @@ struct SourcesView: View {
   @State private var showURLImport = false
   @State private var showPasteImport = false
   @State private var showFileImporter = false
+  @State private var showGitHubRepoBrowser = false
   @State private var showUpdateSheet = false
   @State private var importURLText = ""
   @State private var pasteScriptText = ""
@@ -150,6 +151,11 @@ struct SourcesView: View {
         ToolbarItem(placement: .topBarTrailing) {
           Menu {
             Button {
+              showGitHubRepoBrowser = true
+            } label: {
+              Label("订阅 GitHub 音源仓库", systemImage: "arrow.triangle.branch")
+            }
+            Button {
               importURLText = ""
               showURLImport = true
             } label: {
@@ -181,6 +187,7 @@ struct SourcesView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
       }
+      .sheet(isPresented: $showGitHubRepoBrowser) { GitHubRepoBrowserSheet() }
       .sheet(isPresented: $showURLImport) { urlImportSheet }
       .sheet(isPresented: $showPasteImport) { pasteImportSheet }
       .sheet(isPresented: $showUpdateSheet) { AppUpdateSheet() }
@@ -258,6 +265,7 @@ struct SourcesView: View {
           Spacer()
           NavigationLink {
             SourceLibraryManageView(
+              onBrowseGitHubRepo: { showGitHubRepoBrowser = true },
               onImportURL: { importURLText = ""; showURLImport = true },
               onImportFile: { showFileImporter = true },
               onImportPaste: { pasteScriptText = UIPasteboard.general.string ?? ""; showPasteImport = true }
@@ -268,6 +276,38 @@ struct SourcesView: View {
               .foregroundStyle(IMusicPalette.accent)
           }
           .fixedSize()
+        }
+
+        if sourceManager.trackableSourceCount > 0 || sourceManager.scripts.count >= 2 {
+          HStack(spacing: 8) {
+            if sourceManager.trackableSourceCount > 0 {
+              Label("自动跟踪 \(sourceManager.trackableSourceCount) 个源", systemImage: "arrow.triangle.2.circlepath")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+            if sourceManager.scripts.count >= 2 {
+              Label("多源容灾就绪", systemImage: "shield.checkered")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.green)
+            }
+            Spacer()
+            if sourceManager.trackableSourceCount > 0 {
+              Button {
+                Task { await sourceManager.checkAllSourceUpdates(force: true) }
+              } label: {
+                if sourceManager.isCheckingUpdates {
+                  ProgressView().scaleEffect(0.7)
+                } else {
+                  Text("检查更新")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(IMusicPalette.accent)
+                }
+              }
+              .buttonStyle(.plain)
+              .disabled(sourceManager.isCheckingUpdates)
+            }
+          }
+          .padding(.top, 2)
         }
       } else {
         VStack(alignment: .leading, spacing: 10) {
@@ -283,13 +323,14 @@ struct SourcesView: View {
             VStack(alignment: .leading, spacing: 3) {
               Text("尚未配置落雪音源")
                 .font(.headline)
-              Text("导入标准 LX Music .js 脚本即可解锁全平台无损播放")
+              Text("支持订阅 GitHub 仓库自动跟踪更新，或导入 .js 脚本")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
           }
 
           Menu {
+            Button("订阅 GitHub 音源仓库") { showGitHubRepoBrowser = true }
             Button("从 URL 链接导入") { importURLText = ""; showURLImport = true }
             Button("从本地 .js 文件导入") { showFileImporter = true }
             Button("粘贴脚本代码") { pasteScriptText = UIPasteboard.general.string ?? ""; showPasteImport = true }
@@ -371,7 +412,7 @@ struct SourcesView: View {
         } header: {
           Text("输入落雪音源 .js 下载链接")
         } footer: {
-          Text("导入后将在本地 JavaScriptCore 沙箱中自动初始化并校验支持平台。")
+          Text("支持直接粘贴 GitHub blob 网页链接，将自动转为 Raw 直链并在后续自动跟踪更新。")
         }
 
         Section {
@@ -449,20 +490,64 @@ struct SourcesView: View {
   }
 }
 
-/// Secondary screen: Manage multiple imported LX scripts cleanly.
+/// Secondary screen: Manage multiple imported LX scripts, GitHub tracking & mirror settings.
 private struct SourceLibraryManageView: View {
+  let onBrowseGitHubRepo: () -> Void
   let onImportURL: () -> Void
   let onImportFile: () -> Void
   let onImportPaste: () -> Void
 
   @EnvironmentObject private var sourceManager: LXSourceManager
 
+  private static let timeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "MM-dd HH:mm"
+    return f
+  }()
+
   var body: some View {
     List {
+      Section {
+        Button {
+          Task { await sourceManager.checkAllSourceUpdates(force: true) }
+        } label: {
+          HStack {
+            Label("立即检查全部音源更新", systemImage: "arrow.triangle.2.circlepath")
+              .foregroundStyle(.primary)
+            Spacer()
+            if sourceManager.isCheckingUpdates {
+              ProgressView().scaleEffect(0.85)
+            } else {
+              Text("跟踪 \(sourceManager.trackableSourceCount) 个")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+        .disabled(sourceManager.isCheckingUpdates || sourceManager.trackableSourceCount == 0)
+
+        Button {
+          onBrowseGitHubRepo()
+        } label: {
+          Label("订阅 GitHub 音源仓库", systemImage: "arrow.triangle.branch")
+            .foregroundStyle(IMusicPalette.accent)
+        }
+      } header: {
+        Text("GitHub 自动跟踪与热更新")
+      } footer: {
+        if sourceManager.scripts.count >= 2 {
+          Text("多音源自动容灾已就绪：主音源解析失败或不支持该平台时，将自动按序切换备用音源接管播放。")
+        } else {
+          Text("建议导入 2 个以上音源；当主音源失效时系统会自动启用备用源容灾。")
+        }
+      }
+
       if sourceManager.scripts.isEmpty {
-        ContentUnavailableView("暂无已导入音源", systemImage: "snowflake")
+        Section {
+          ContentUnavailableView("暂无已导入音源", systemImage: "snowflake")
+        }
       } else {
-        Section("点击音源立即切换（左滑删除）") {
+        Section("已导入音源（点选切换 · 左滑控制跟踪或删除）") {
           ForEach(sourceManager.scripts) { script in
             let isSelected = sourceManager.activeScriptID == script.id
             HStack(spacing: 12) {
@@ -470,13 +555,44 @@ private struct SourceLibraryManageView: View {
                 .font(.title3)
                 .foregroundStyle(isSelected ? IMusicPalette.accent : .secondary)
 
-              VStack(alignment: .leading, spacing: 3) {
-                Text(script.name)
-                  .font(.body.weight(.semibold))
+              VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                  Text(script.name)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(1)
+
+                  if script.isTrackable {
+                    Text(script.autoUpdateEnabled ? "自动跟踪" : "已暂停")
+                      .font(.system(size: 9.5, weight: .bold))
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 2)
+                      .background((script.autoUpdateEnabled ? Color.green : Color.secondary).opacity(0.14))
+                      .foregroundStyle(script.autoUpdateEnabled ? .green : .secondary)
+                      .clipShape(Capsule())
+                  } else {
+                    Text("本地")
+                      .font(.system(size: 9.5, weight: .bold))
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 2)
+                      .background(Color.secondary.opacity(0.14))
+                      .foregroundStyle(.secondary)
+                      .clipShape(Capsule())
+                  }
+                }
+
                 Text("v\(script.version) · \(script.author)\(script.description.isEmpty ? "" : " · \(script.description)")")
                   .font(.caption)
                   .foregroundStyle(.secondary)
                   .lineLimit(2)
+
+                if script.isTrackable {
+                  let repoPrefix = script.trackedRepo.map { "\($0) · " } ?? ""
+                  let checkedText = script.lastCheckedAt.map { "上次检查 \(Self.timeFormatter.string(from: $0))" } ?? "等待首次检查"
+                  Text("\(repoPrefix)\(checkedText)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                }
               }
 
               Spacer()
@@ -502,9 +618,45 @@ private struct SourceLibraryManageView: View {
               } label: {
                 Label("删除", systemImage: "trash")
               }
+
+              if script.isTrackable {
+                Button {
+                  sourceManager.toggleAutoUpdate(for: script)
+                } label: {
+                  Label(
+                    script.autoUpdateEnabled ? "暂停跟踪" : "开启跟踪",
+                    systemImage: script.autoUpdateEnabled ? "pause.circle" : "arrow.triangle.2.circlepath"
+                  )
+                }
+                .tint(script.autoUpdateEnabled ? .orange : .green)
+              }
             }
           }
         }
+      }
+
+      Section {
+        HStack(spacing: 8) {
+          TextField("留空则直连（如 https://ghproxy.net/）", text: $sourceManager.githubMirrorPrefix)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.URL)
+            .font(.subheadline)
+
+          if !sourceManager.githubMirrorPrefix.isEmpty {
+            Button {
+              sourceManager.githubMirrorPrefix = ""
+            } label: {
+              Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      } header: {
+        Text("GitHub 加速镜像前缀（可选）")
+      } footer: {
+        Text("仅拉取 GitHub 音源脚本时优先使用该前缀；若加速节点不可用，将自动无缝回退至 GitHub 直连。")
       }
     }
     .navigationTitle("音源管理")
@@ -512,6 +664,7 @@ private struct SourceLibraryManageView: View {
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         Menu {
+          Button("订阅 GitHub 仓库", action: onBrowseGitHubRepo)
           Button("URL 链接导入", action: onImportURL)
           Button("本地文件导入", action: onImportFile)
           Button("粘贴脚本代码", action: onImportPaste)

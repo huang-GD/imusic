@@ -24,6 +24,7 @@ struct RootTabView: View {
   let searchService: MusicSearchService
 
   @EnvironmentObject private var player: AudioPlayerManager
+  @EnvironmentObject private var sourceManager: LXSourceManager
   @EnvironmentObject private var updateChecker: AppUpdateChecker
   @State private var selectedTab: MainTab = .discover
   @State private var returnTab: MainTab = .discover
@@ -112,7 +113,7 @@ struct RootTabView: View {
     }
     .ignoresSafeArea(.keyboard, edges: .bottom)
     .overlay(alignment: .top) {
-      if let banner = player.statusBanner {
+      if let banner = activeBannerText {
         Text(banner)
           .font(.footnote.weight(.semibold))
           .foregroundStyle(.white)
@@ -125,7 +126,11 @@ struct RootTabView: View {
           .transition(.move(edge: .top).combined(with: .opacity))
       }
     }
-    .animation(.easeOut(duration: 0.24), value: player.statusBanner)
+    .animation(.easeOut(duration: 0.24), value: activeBannerText)
+  }
+
+  private var activeBannerText: String? {
+    player.statusBanner ?? sourceManager.updateNoticeBanner
   }
 
   private var activeBaseTab: MainTab {

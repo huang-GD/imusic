@@ -94,4 +94,47 @@ final class iMusicTests: XCTestCase {
     XCTAssertFalse(SodaRoamService.isCleanOriginalTrack(djNoise))
     XCTAssertTrue(SodaRoamService.isCleanOriginalTrack(favSong))
   }
+
+  func testGitHubSourceDiscoveryAndBackwardCompatibleDecoding() throws {
+    let blobURL = "https://github.com/pdone/lx-music-source/blob/main/allinone/latest.js"
+    let expectedRaw = "https://raw.githubusercontent.com/pdone/lx-music-source/main/allinone/latest.js"
+    XCTAssertEqual(GitHubSourceDiscoveryService.normalizeScriptURL(blobURL), expectedRaw)
+
+    let slug1 = GitHubSourceDiscoveryService.parseRepoSlug("pdone/lx-music-source")
+    XCTAssertEqual(slug1?.owner, "pdone")
+    XCTAssertEqual(slug1?.repo, "lx-music-source")
+
+    let slug2 = GitHubSourceDiscoveryService.parseRepoSlug("https://github.com/pdone/lx-music-source.git")
+    XCTAssertEqual(slug2?.owner, "pdone")
+    XCTAssertEqual(slug2?.repo, "lx-music-source")
+
+    let directOnly = GitHubSourceDiscoveryService.candidateURLs(for: blobURL, mirrorPrefix: "")
+    XCTAssertEqual(directOnly.map(\.absoluteString), [expectedRaw])
+
+    let withMirror = GitHubSourceDiscoveryService.candidateURLs(for: blobURL, mirrorPrefix: "https://ghproxy.net")
+    XCTAssertEqual(withMirror.count, 2)
+    XCTAssertEqual(withMirror[0].absoluteString, "https://ghproxy.net/\(expectedRaw)")
+    XCTAssertEqual(withMirror[1].absoluteString, expectedRaw)
+
+    // Backward-compatible decoding of legacy v1.5 `LXSourceScript` JSON without new v1.6 fields
+    let legacyJSON = """
+    {
+      "id": "11111111-1111-1111-1111-111111111111",
+      "name": "旧版音源",
+      "description": "legacy",
+      "version": "1.0.0",
+      "author": "Tester",
+      "homepage": "",
+      "rawScript": "console.log('hi')",
+      "sourceURL": "\(expectedRaw)",
+      "importedAt": 700000000
+    }
+    """.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode(LXSourceScript.self, from: legacyJSON)
+    XCTAssertEqual(decoded.name, "旧版音源")
+    XCTAssertTrue(decoded.isTrackable)
+    XCTAssertTrue(decoded.autoUpdateEnabled)
+    XCTAssertNil(decoded.trackedRepo)
+    XCTAssertNil(decoded.contentHash)
+  }
 }

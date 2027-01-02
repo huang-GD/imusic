@@ -44,7 +44,9 @@ struct iMusicApp: App {
         .environmentObject(playerManager)
         .environmentObject(updateChecker)
         .task {
-          await updateChecker.checkSilently()
+          async let appUpdate: Void = updateChecker.checkSilently()
+          async let sourceUpdates: Int = sourceManager.checkAllSourceUpdates(force: false)
+          _ = await (appUpdate, sourceUpdates)
         }
     }
   }
