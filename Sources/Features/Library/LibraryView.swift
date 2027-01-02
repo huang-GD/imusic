@@ -566,8 +566,7 @@ struct TasteProfileDetailSheet: View {
           Button {
             dismiss()
             Task {
-              await player.startSmartRoaming()
-              onOpenPlayer()
+              if await player.startSmartRoaming() { onOpenPlayer() }
             }
           } label: {
             Label("按当前品味开启智能随机漫游", systemImage: "sparkles")
@@ -577,7 +576,7 @@ struct TasteProfileDetailSheet: View {
         } header: {
           Text("智能随机算法依据（完全本地计算，不上传云端）")
         } footer: {
-          Text("听完 ≥80% 或单曲重播/收藏/下载会显著加权；播放 ≤15 秒快切会自动降权。")
+          Text("听完 ≥75% 或单曲重播/收藏/下载会显著加权；播放 ≤15 秒快切会自动降权。")
         }
 
         if !tasteProfile.summary.topArtists.isEmpty {

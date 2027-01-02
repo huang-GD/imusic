@@ -121,6 +121,9 @@ struct Song: Identifiable, Codable, Hashable, Sendable {
   var qualityHashes: [String: String]
   var qualities: [String]
   var recommendReason: String?
+  var chartRank: Int?
+  var artistHit: Bool?
+  var credits: [Artist]?
 
   init(
     platform: MusicPlatform,
@@ -137,7 +140,8 @@ struct Song: Identifiable, Codable, Hashable, Sendable {
     hash: String? = nil,
     qualityHashes: [String: String] = [:],
     qualities: [String] = ["128k", "320k", "flac"],
-    recommendReason: String? = nil
+    recommendReason: String? = nil,
+    credits: [Artist]? = nil
   ) {
     self.id = "\(platform.rawValue)_\(songmid)"
     self.platform = platform
@@ -155,6 +159,7 @@ struct Song: Identifiable, Codable, Hashable, Sendable {
     self.qualityHashes = qualityHashes
     self.qualities = qualities
     self.recommendReason = recommendReason
+    self.credits = credits
   }
 
   var formattedDuration: String {
@@ -164,31 +169,44 @@ struct Song: Identifiable, Codable, Hashable, Sendable {
   }
 
   var primaryArtists: [String] {
-    let separators = CharacterSet(charactersIn: "/、,&，")
-    let parts = artist.components(separatedBy: separators)
+    if let credits, !credits.isEmpty { return credits.map(\.name) }
+    return Self.splitArtists(artist)
+  }
+
+  static func splitArtists(_ artist: String) -> [String] {
+    // Bare slashes and ampersands occur inside artist names. Do not manufacture
+    // separate credits for AC/DC or Simon & Garfunkel from ambiguous Latin text.
+    let range = NSRange(artist.startIndex..., in: artist)
+    let separated = collaboration?.stringByReplacingMatches(
+      in: artist, range: range, withTemplate: "、"
+    ) ?? artist
+    let parts = separated.components(separatedBy: CharacterSet(charactersIn: "、,，;；"))
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }
     return parts.isEmpty ? [artist] : parts
   }
 
-  /// Cross-platform canonical fingerprint (title + primary artist) to deduplicate
-  /// identical tracks returned by Netease / QQ / Kuwo / Kugou.
+  private static let collaboration = try? NSRegularExpression(
+    pattern: #"(?i)\s+/\s+|\s+(?:feat\.?|ft\.?|featuring)\s+|(?<=\p{Han})\s*[/&＆]\s*(?=\p{Han})"#
+  )
+
+  /// Compare the full credit, independent of token boundaries. An ambiguous
+  /// "A & B" string and two structured credits have the same fingerprint,
+  /// without turning text fragments into artist identities.
   var normalizedTrackKey: String {
     let cleanTitle = Self.normalizeText(stripBracketedSuffix(name))
-    let cleanArtist = Self.normalizeText(primaryArtists.first ?? artist)
+    let cleanArtist = Self.normalizeText(primaryArtists.joined())
     return "\(cleanTitle)|\(cleanArtist)"
   }
 
+  private static let bracketed = try? NSRegularExpression(
+    pattern: #"\([^)]*\)|（[^）]*）|\[[^\]]*\]|【[^】]*】"#
+  )
+
   private func stripBracketedSuffix(_ input: String) -> String {
-    var result = input
-    let patterns = [#"\([^)]*\)"#, #"（[^）]*）"#, #"\[[^\]]*\]"#, #"【[^】]*】"#]
-    for p in patterns {
-      if let regex = try? NSRegularExpression(pattern: p) {
-        let range = NSRange(result.startIndex..., in: result)
-        result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-      }
-    }
-    return result
+    Self.bracketed?.stringByReplacingMatches(
+      in: input, range: NSRange(input.startIndex..., in: input), withTemplate: ""
+    ) ?? input
   }
 
   private static func normalizeText(_ input: String) -> String {

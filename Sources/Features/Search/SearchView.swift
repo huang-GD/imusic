@@ -1,5 +1,36 @@
 import SwiftUI
 
+@MainActor
+final class DiscoveryState: ObservableObject {
+  @Published private(set) var result: DiscoveryResult?
+  @Published private(set) var loading = false
+  private var request: Task<Void, Never>?
+  private var revision = UUID()
+
+  func clear() {
+    request?.cancel()
+    revision = UUID()
+    loading = false
+    result = nil
+  }
+
+  @discardableResult
+  func run(_ fetch: @escaping () async -> DiscoveryResult) -> Task<Void, Never> {
+    clear()
+    loading = true
+    let token = revision
+    let task = Task { [weak self] in
+      guard !Task.isCancelled else { return }
+      let response = await fetch()
+      guard !Task.isCancelled, let self, self.revision == token else { return }
+      self.result = response
+      self.loading = false
+    }
+    request = task
+    return task
+  }
+}
+
 /// Discover tab combining 4-platform search and live Top Charts.
 struct SearchView: View {
   let searchService: MusicSearchService
@@ -11,9 +42,10 @@ struct SearchView: View {
 
   @State private var query = ""
   @State private var selectedPlatform: MusicPlatform? = nil // nil = 全部平台
-  @State private var results: [Song] = []
-  @State private var isSearching = false
-  @State private var hasSearched = false
+  @StateObject private var search = DiscoveryState()
+  private var results: [Song] { search.result?.songs ?? [] }
+  private var artists: [Artist] { search.result?.artists ?? [] }
+  private var hasSearched: Bool { search.result != nil || search.loading }
   @State private var songForPlaylist: Song?
 
   private let chartColumns = [
@@ -34,7 +66,10 @@ struct SearchView: View {
           HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
               .foregroundStyle(.secondary)
-            TextField("搜索歌曲、歌手或专辑", text: $query)
+            TextField("搜索歌曲、歌手或专辑", text: Binding(get: { query }, set: {
+              query = $0
+              search.clear()
+            }))
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
               .submitLabel(.search)
@@ -42,8 +77,7 @@ struct SearchView: View {
             if !query.isEmpty {
               Button {
                 query = ""
-                results = []
-                hasSearched = false
+                search.clear()
               } label: {
                 Image(systemName: "xmark.circle.fill")
                   .foregroundStyle(.secondary)
@@ -83,7 +117,7 @@ struct SearchView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
           }
 
-          if isSearching {
+          if search.loading {
             VStack(spacing: 12) {
               ProgressView()
               Text("正在检索曲库...")
@@ -126,16 +160,53 @@ struct SearchView: View {
 
   @ViewBuilder
   private var searchResultsSection: some View {
+    if search.result?.hadFailure == true {
+      Button(action: performSearch) {
+        Label(results.isEmpty && artists.isEmpty ? "搜索失败，点击重试" : "部分结果加载失败，点击重试",
+              systemImage: "arrow.clockwise")
+          .font(.subheadline)
+      }
+    }
+    if !artists.isEmpty {
+      Text("歌手").font(.headline)
+      LazyVStack(spacing: 8) {
+        ForEach(artists) { artist in
+          NavigationLink {
+            ArtistDetailView(artist: artist, known: results, service: searchService, onOpenPlayer: onOpenPlayer)
+          } label: {
+            HStack(spacing: 12) {
+              Image(systemName: "person.crop.circle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(IMusicPalette.accent)
+              VStack(alignment: .leading, spacing: 4) {
+                Text(artist.name).font(.subheadline.bold())
+                Text(artist.subtitle).font(.caption).foregroundStyle(.secondary)
+                if let example = results.first(where: artist.includes) {
+                  Text(example.name).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+                }
+              }
+              Spacer()
+              Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+          }
+          .buttonStyle(.plain)
+        }
+      }
+    }
     if results.isEmpty {
-      ContentUnavailableView(
-        "未找到相关歌曲",
-        systemImage: "music.note.list",
-        description: Text("换个关键词或切换其他音乐平台试试")
-      )
-      .padding(.top, 36)
+      if search.result?.hadFailure != true {
+        ContentUnavailableView(
+          artists.isEmpty ? "未找到相关歌手或歌曲" : "未找到相关歌曲",
+          systemImage: "music.note.list",
+          description: Text("换个关键词或切换其他音乐平台试试")
+        )
+        .padding(.top, 36)
+      }
     } else {
       HStack {
-        Text("搜索结果")
+        Text("歌曲")
           .font(.headline)
         Spacer()
         Text("\(results.count) 首")
@@ -273,15 +344,92 @@ struct SearchView: View {
 
   private func performSearch() {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
+    guard !trimmed.isEmpty else { search.clear(); return }
     libraryStore.addSearchQuery(trimmed)
-    isSearching = true
-    hasSearched = true
-    Task {
-      let songs = await searchService.search(keyword: trimmed, platform: selectedPlatform, page: 1, limit: 24)
-      results = songs
-      isSearching = false
+    let platform = selectedPlatform
+    search.run { [searchService] in
+      await searchService.discover(keyword: trimmed, platform: platform)
     }
+  }
+}
+
+private extension Artist {
+  var subtitle: String {
+    platform.displayName + (platformID.map { " · ID \($0)" } ?? " · 按署名匹配，可能有同名歌手")
+  }
+}
+
+private struct ArtistDetailView: View {
+  let artist: Artist
+  let known: [Song]
+  let service: MusicSearchService
+  let onOpenPlayer: () -> Void
+
+  @EnvironmentObject private var player: AudioPlayerManager
+  @StateObject private var page = DiscoveryState()
+  @State private var songForPlaylist: Song?
+
+  private var songs: [Song] { page.result?.songs ?? [] }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
+          Text(artist.subtitle).font(.caption.weight(.semibold))
+          Text(artist.name).font(.title.bold())
+          if let first = songs.first {
+            Button { play(first) } label: {
+              Label("播放全部 · \(songs.count) 首", systemImage: "play.fill")
+                .font(.subheadline.bold())
+                .padding(.horizontal, 16).padding(.vertical, 9)
+                .background(.white, in: Capsule())
+                .foregroundStyle(IMusicPalette.accent)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .foregroundStyle(.white)
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(IMusicPalette.gradient(for: artist.id))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+        if page.loading {
+          ProgressView("正在加载歌手歌曲…").frame(maxWidth: .infinity)
+        } else if page.result?.hadFailure == true {
+          Button(action: load) {
+            Label(songs.isEmpty ? "加载失败，点击重试" : "部分歌曲加载失败，点击重试", systemImage: "arrow.clockwise")
+          }
+        } else if songs.isEmpty {
+          ContentUnavailableView("暂无该歌手的歌曲", systemImage: "music.note.list")
+          Button("重新加载", action: load).frame(maxWidth: .infinity)
+        }
+
+        LazyVStack(spacing: 2) {
+          ForEach(songs) { song in
+            SongRowView(song: song, isPlayingCurrent: player.currentSong?.id == song.id,
+                        onPlay: { play(song) }, onAddToPlaylist: { songForPlaylist = song })
+            Divider().padding(.leading, 60)
+          }
+        }
+      }
+      .padding(.horizontal, 16)
+      .padding(.bottom, 108)
+    }
+    .navigationTitle("歌手主页")
+    .navigationBarTitleDisplayMode(.inline)
+    .onAppear(perform: load)
+    .onDisappear { page.clear() }
+    .sheet(item: $songForPlaylist) { song in AddToPlaylistSheet(song: song) }
+  }
+
+  private func load() {
+    page.run { [service, artist, known] in await service.artistPage(artist, known: known) }
+  }
+
+  private func play(_ song: Song) {
+    player.playArtist(artist, song: song, in: songs)
+    onOpenPlayer()
   }
 }
 

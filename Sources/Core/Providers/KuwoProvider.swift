@@ -5,19 +5,19 @@ struct KuwoProvider: MusicProvider {
 
   func search(keyword: String, page: Int, limit: Int) async throws -> [Song] {
     let pn = max(0, page - 1)
-    let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
+    let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? keyword
     let urlStr = "https://search.kuwo.cn/r.s?client=kt&all=\(encoded)&pn=\(pn)&rn=\(limit)&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
-    guard let url = URL(string: urlStr) else { return [] }
+    guard let url = URL(string: urlStr) else { throw URLError(.badURL) }
 
     var req = URLRequest(url: url)
     req.timeoutInterval = 12
     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
-    let (data, _) = try await URLSession.shared.data(for: req)
+    let data = try await searchData(for: req)
     // Kuwo occasionally returns single-quoted keys; handle standard JSON first.
     guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let abslist = root["abslist"] as? [[String: Any]] else {
-      return []
+      throw URLError(.cannotParseResponse)
     }
 
     return abslist.compactMap { item -> Song? in
@@ -26,7 +26,7 @@ struct KuwoProvider: MusicProvider {
       guard !rid.isEmpty else { return nil }
 
       let name = decodeHTML((item["SONGNAME"] as? String) ?? (item["NAME"] as? String) ?? "未知歌曲")
-      let artist = decodeHTML((item["ARTIST"] as? String) ?? "未知歌手").replacingOccurrences(of: "&", with: " / ")
+      let artist = decodeHTML((item["ARTIST"] as? String) ?? "未知歌手")
       let albumName = decodeHTML((item["ALBUM"] as? String) ?? "")
       let albumId = item["ALBUMID"].map { String(describing: $0) }
       let duration = Double((item["DURATION"] as? String) ?? "") ?? (item["DURATION"] as? Double) ?? 0
@@ -59,7 +59,8 @@ struct KuwoProvider: MusicProvider {
         duration: duration,
         coverURL: coverURL,
         publishYear: publishYear,
-        qualities: qualities
+        qualities: qualities,
+        credits: Artist.fromText(artist, platform: .kw, soloID: item["ARTISTID"])
       )
     }
   }
