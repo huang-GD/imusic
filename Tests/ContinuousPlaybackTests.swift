@@ -49,6 +49,9 @@ private final class FixtureOutput: PlaybackOutput {
   var blocked = Set<String>()
   var brokenQueue = Set<String>()
   var delays: [String: ResponseGate] = [:]
+  var readinessGates: [String: ResponseGate] = [:]
+  var failedBeforeReady = Set<String>()
+  var staged: [String] = []
   var attempts: [String] = []
   var started: [String] = []
   var handoffs: [String] = []
@@ -60,6 +63,19 @@ private final class FixtureOutput: PlaybackOutput {
     if let gate = delays[song.id] { await gate.wait() }
     if fails { throw URLError(.cannotLoadFromNetwork) }
     return PlaybackTrack(song: song, quality: .q320k, isOffline: false, item: nil)
+  }
+
+  func stageChannel(_ track: PlaybackTrack) async -> StagedPlayback? {
+    staged.append(track.song.id)
+    // The candidate has been inserted on its own output but is not ready yet.
+    // Ignore cancellation to exercise the manager's ownership check on return.
+    if let gate = readinessGates[track.song.id] { await gate.wait() }
+    if failedBeforeReady.contains(track.song.id) { return nil }
+    return StagedPlayback(track: track, player: nil)
+  }
+
+  func commitChannel(_ staged: StagedPlayback) -> Bool {
+    activate(staged.track, queued: false)
   }
 
   func enqueue(_ track: PlaybackTrack) -> Bool {
@@ -505,6 +521,211 @@ final class ContinuousPlaybackTests: XCTestCase {
       let expected = outcome == .pause ? [tracks[0].id] : [tracks[0].id, next.id]
       XCTAssertEqual(output.started, expected, "\(outcome)")
       XCTAssertEqual(player.currentSong?.id, expected.last)
+    }
+  }
+
+  @MainActor
+  func testLastBrokenRoamCandidateWaitsForInFlightRefill() async throws {
+    for preload in [true, false] {
+      let output = FixtureOutput()
+      let player = makePlayer(at: try temporaryDirectory(), output: output)
+      let a = song(0), b = song(1), c = song(2)
+      let refill = ResponseGate()
+      let session = RoamSession(channel: .comprehensive, excluded: [], initial: [a, b]) { page, _ in
+        guard page == 0 else { return [] }
+        await refill.wait()
+        return [c]
+      }
+      let began = await player.beginRoam(session, selected: a)
+      XCTAssertTrue(began)
+      await refill.waitForRequest()
+      output.blocked = [b.id]
+      if preload {
+        await player.schedulePreloadUpcoming(delay: 0)?.value
+        XCTAssertNil(player.preloadedSongID)
+      }
+      player.playNext(manualTrigger: false)
+      for _ in 0..<100 where !output.attempts.contains(b.id) { await Task.yield() }
+      XCTAssertEqual(output.attempts, [a.id, b.id])
+      XCTAssertEqual(session.pending.map(\.id), [b.id])
+      XCTAssertEqual(session.page, 1)
+      XCTAssertTrue(player.waitingForNext)
+      XCTAssertFalse(player.needsRoamRetry)
+      player.playNext() // Same handoff while the request is outstanding.
+      refill.finish()
+      await player.advanceTask?.value
+      XCTAssertEqual(output.attempts, [a.id, b.id, c.id])
+      XCTAssertEqual(output.started, [a.id, c.id])
+      XCTAssertEqual(player.currentSong?.id, c.id)
+      XCTAssertFalse(player.needsRoamRetry)
+      XCTAssertFalse(session.excluded.contains(b.normalizedTrackKey))
+    }
+  }
+
+  @MainActor
+  func testRoamRetryFetchesAnotherBatchBeforeRetryingBrokenSong() async throws {
+    let output = FixtureOutput()
+    let player = makePlayer(at: try temporaryDirectory(), output: output)
+    let a = song(0), b = song(1), c = song(2)
+    let outage = ResponseGate(), restored = ResponseGate()
+    let session = RoamSession(channel: .comprehensive, excluded: [], initial: [a, b]) { page, _ in
+      if page < 2 { await outage.wait(); return [] }
+      guard page == 2 else { return [] }
+      await restored.wait()
+      return [b, c]
+    }
+    let began = await player.beginRoam(session, selected: a)
+    XCTAssertTrue(began)
+    await outage.waitForRequest()
+    output.blocked = [b.id]
+    await player.schedulePreloadUpcoming(delay: 0)?.value
+    player.playNext(manualTrigger: false)
+    outage.finish()
+    await player.advanceTask?.value
+    XCTAssertEqual(session.page, 2)
+    XCTAssertTrue(player.needsRoamRetry)
+    XCTAssertEqual(output.started, [a.id])
+    player.playNext()
+    await restored.waitForRequest()
+    XCTAssertTrue(player.waitingForNext)
+    XCTAssertEqual(session.page, 3)
+    XCTAssertEqual(output.attempts, [a.id, b.id])
+    restored.finish()
+    await player.advanceTask?.value
+    XCTAssertEqual(output.attempts, [a.id, b.id, c.id])
+    XCTAssertEqual(output.started, [a.id, c.id])
+    XCTAssertFalse(player.needsRoamRetry)
+  }
+
+  @MainActor
+  func testRefillThresholdUsesEligibleCount() async throws {
+    let broken = (1...8).map { song($0) }
+    let blocked = Set(broken.map(\.normalizedTrackKey))
+    let fresh = song(9)
+    let session = RoamSession(channel: .comprehensive, excluded: [], initial: broken) { _, _ in [fresh] }
+    XCTAssertNil(session.refillIfNeeded())
+    XCTAssertEqual(session.eligibleCount(avoiding: blocked), 0)
+    await session.refillIfNeeded(avoiding: blocked)?.value
+    XCTAssertEqual(session.eligibleCount(avoiding: blocked), 1)
+    XCTAssertEqual(session.reserve(avoiding: blocked, using: { _ in 0 })?.id, fresh.id)
+  }
+
+  @MainActor
+  func testArtistRetriesContinueAfterThreeBrokenTracks() async throws {
+    for preload in [false, true] {
+      let output = FixtureOutput()
+      let player = makePlayer(at: try temporaryDirectory(), output: output)
+      let tracks = artistSongs(5)
+      let bad = tracks[1...3].map(\.id)
+      output.blocked = Set(bad)
+      var mixed = tracks
+      mixed.insert(song(99), at: 4)
+      player.playArtist(singer, song: tracks[0], in: mixed)
+      await player.loadTask?.value
+      if preload {
+        await player.schedulePreloadUpcoming(delay: 0)?.value
+        XCTAssertEqual(output.attempts, [tracks[0].id] + bad)
+        XCTAssertNil(output.queued)
+      }
+      player.playNext(manualTrigger: false)
+      await player.advanceTask?.value
+      if !preload {
+        XCTAssertTrue(player.needsRoamRetry)
+        XCTAssertEqual(output.attempts, [tracks[0].id] + bad)
+        player.playNext()
+        await player.advanceTask?.value
+      }
+      XCTAssertEqual(output.attempts, tracks.map(\.id))
+      XCTAssertEqual(output.started, [tracks[0].id, tracks[4].id])
+      XCTAssertEqual(player.queueArtist, singer)
+      XCTAssertFalse(player.needsRoamRetry)
+    }
+  }
+
+  @MainActor
+  func testArtistRetriesWrapOnlyAfterFullFailedPass() async throws {
+    let output = FixtureOutput()
+    let player = makePlayer(at: try temporaryDirectory(), output: output)
+    let tracks = artistSongs(5)
+    output.blocked = Set(tracks.dropFirst().map(\.id))
+    player.playArtist(singer, song: tracks[0], in: tracks)
+    await player.loadTask?.value
+    for _ in 0..<2 {
+      player.playNext()
+      await player.advanceTask?.value
+      XCTAssertTrue(player.needsRoamRetry)
+    }
+    XCTAssertEqual(output.attempts, tracks.map(\.id))
+    XCTAssertEqual(output.started, [tracks[0].id])
+    output.blocked.remove(tracks[1].id)
+    player.playNext()
+    await player.advanceTask?.value
+    XCTAssertEqual(output.started, [tracks[0].id, tracks[1].id])
+    XCTAssertFalse(player.needsRoamRetry)
+  }
+
+  @MainActor
+  func testChannelTakeoverWaitsForFirstReadyAndIgnoresLateResults() async throws {
+    enum Outcome: CaseIterable { case ready, failed, failedWhilePlaying, cancel, pause, lateReady, lateFailure }
+    for outcome in Outcome.allCases {
+      let directory = try temporaryDirectory()
+      let output = FixtureOutput()
+      let player = makePlayer(at: directory, output: output)
+      let tracks = artistSongs(3)
+      player.playArtist(singer, song: tracks[0], in: tracks)
+      await player.loadTask?.value
+      await player.schedulePreloadUpcoming(delay: 0)?.value
+      let candidate = song(42), manual = song(99)
+      let gate = ResponseGate()
+      output.readinessGates[candidate.id] = gate
+      if [Outcome.failed, .failedWhilePlaying, .lateFailure].contains(outcome) {
+        output.failedBeforeReady.insert(candidate.id)
+      }
+      let session = RoamSession(channel: .freshExplore, excluded: [], initial: [candidate]) { _, _ in [] }
+      let start = Task { await player.beginRoam(session, selected: candidate) }
+      await gate.waitForRequest()
+      XCTAssertEqual(output.staged, [candidate.id])
+      XCTAssertEqual(output.queued, tracks[1].id)
+      XCTAssertEqual(player.currentSong?.id, tracks[0].id)
+      XCTAssertEqual(player.queueArtist, singer)
+      if outcome != .failedWhilePlaying { player.playNext(manualTrigger: false) }
+      XCTAssertEqual(output.started, [tracks[0].id])
+      switch outcome {
+      case .cancel: player.cancelPendingStart()
+      case .pause: player.pausePlayback()
+      case .lateReady, .lateFailure:
+        player.play(song: manual, in: [manual, song(100)])
+        await player.loadTask?.value
+      default: break
+      }
+      gate.finish()
+      let success = await start.value
+      await player.advanceTask?.value
+      XCTAssertEqual(success, outcome == .ready)
+      let expected: [String]
+      switch outcome {
+      case .ready:
+        expected = [tracks[0].id, candidate.id]
+        XCTAssertNil(player.queueArtist)
+      case .failed, .cancel:
+        expected = [tracks[0].id, tracks[1].id]
+        XCTAssertEqual(output.handoffs, [tracks[1].id])
+        XCTAssertEqual(player.queueArtist, singer)
+      case .failedWhilePlaying:
+        expected = [tracks[0].id]
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.queueArtist, singer)
+        XCTAssertEqual(output.queued, tracks[1].id)
+      case .pause:
+        expected = [tracks[0].id]
+        XCTAssertFalse(player.isPlaying)
+      case .lateReady, .lateFailure:
+        expected = [tracks[0].id, manual.id]
+        XCTAssertEqual(player.queue.map(\.id), [manual.id, song(100).id])
+      }
+      XCTAssertEqual(output.started, expected, "\(outcome)")
+      XCTAssertEqual(player.currentSong?.id, expected.last)
+      XCTAssertEqual(LibraryStore(directory: directory).recentHistory.map(\.id), Array(expected.reversed()))
     }
   }
 

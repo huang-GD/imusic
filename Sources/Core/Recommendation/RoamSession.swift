@@ -32,7 +32,12 @@ final class RoamSession {
     }
   }
 
-  func reserve(avoiding blocked: Set<String> = [], using score: (Song) -> Double, random: () -> Double = { Double.random(in: 0..<1) }) -> Song? {
+  func eligibleCount(avoiding blocked: Set<String>) -> Int {
+    pending.lazy.filter { !blocked.contains($0.normalizedTrackKey) }.count
+  }
+
+  func reserve(avoiding blocked: Set<String> = [], using score: (Song) -> Double,
+               random: () -> Double = { Double.random(in: 0..<1) }) -> Song? {
     if let reserved, !blocked.contains(reserved.normalizedTrackKey) { return reserved }
     release()
     let eligible = pending.filter { !blocked.contains($0.normalizedTrackKey) }
@@ -56,9 +61,9 @@ final class RoamSession {
   }
 
   @discardableResult
-  func refillIfNeeded() -> Task<Void, Never>? {
+  func refillIfNeeded(avoiding blocked: Set<String> = []) -> Task<Void, Never>? {
     if let refill { return refill }
-    guard pending.count < 8 else { return nil }
+    guard eligibleCount(avoiding: blocked) < 8 else { return nil }
     let task = Task { @MainActor [weak self] in
       guard let self else { return }
       defer { self.refill = nil }
