@@ -76,6 +76,11 @@ final class AudioPlayerManager: ObservableObject {
   @Published private(set) var waitingForNext = false
   @Published private(set) var needsRoamRetry = false
   private var trackID = UUID()
+  // Playback intent survives buffering and handoffs. Pausing invalidates
+  // callbacks even while the same item is still fading out.
+  private var playbackIntent: UUID?
+  private var resumeAfterInterruption = false
+  private let registerSystemControls: Bool
   private var feedbackRecorded = false
   private var sessionIntent = SmartShuffleEngine.SessionIntent()
 
@@ -127,6 +132,7 @@ final class AudioPlayerManager: ObservableObject {
     self.libraryStore = libraryStore
     self.downloadManager = downloadManager
     self.tasteProfile = tasteProfile
+    self.registerSystemControls = registerSystemControls
     let player = AVQueuePlayer()
     self.player = player
     self.output = output ?? QueuePlaybackOutput(player: player, downloads: downloadManager, source: sourceManager)
@@ -237,7 +243,7 @@ final class AudioPlayerManager: ObservableObject {
     fadeTask?.cancel()
     fadeGeneration += 1
     isLoadingTrack = false
-    itemObservation = nil
+    stopObservingCurrentItem()
     cancelPreload()
     if rememberPrevious, hasLoadedCurrentItem, let previous = currentSong, previous.id != raw.id {
       playHistoryStack.append(previous)
@@ -245,6 +251,8 @@ final class AudioPlayerManager: ObservableObject {
     }
     let song = SongMetadataClassifier.enrich(raw)
     trackID = UUID()
+    playbackIntent = UUID()
+    resumeAfterInterruption = false
     currentSong = song
     currentRecommendReason = reason ?? song.recommendReason
     currentQuality = prepared?.track.quality
@@ -266,36 +274,53 @@ final class AudioPlayerManager: ObservableObject {
       player.pause()
       player.removeAllItems()
       isPlaying = false
-      loadTask = Task { [weak self] in
-        guard !Task.isCancelled else { return }
-        await self?.prepareAndStartPlayback(song: song)
-      }
+      loadCurrentTrack(song)
     }
     updateNowPlayingInfo(includeArtwork: true)
   }
 
   func pausePlayback() {
+    suspendPlayback(fade: audioFadeEnabled)
+  }
+
+  private func suspendPlayback(fade: Bool) {
+    playbackIntent = nil
+    resumeAfterInterruption = false
     abandonStart()
     stopAdvancing()
-    pauseWithOptionalFade()
+    loadTask?.cancel()
+    isLoadingTrack = false
+    stopObservingCurrentItem()
+    cancelPreload()
+    pauseWithOptionalFade(enabled: fade)
   }
 
   func togglePlayPause() {
-    if waitingForNext || pendingStart != nil || isPlaying {
+    if waitingForNext || pendingStart != nil || isLoadingTrack || isPlaying {
       pausePlayback()
-      return
+    } else {
+      resumePlayback()
     }
+  }
+
+  private func resumePlayback() {
     if needsRoamRetry {
       playNext()
     } else if let song = currentSong {
-      if hasLoadedCurrentItem && player.currentItem != nil {
-        activateAudioSession()
-        resumeWithOptionalFade()
-      } else {
-        loadTask?.cancel()
-        loadTask = Task { [weak self] in
-          await self?.prepareAndStartPlayback(song: song)
+      playbackIntent = UUID()
+      resumeAfterInterruption = false
+      if let item = player.currentItem, item.status != .failed {
+        observeCurrentItem(item, song: song)
+        let duration = item.duration.seconds
+        if duration.isFinite, duration > 0, player.currentTime().seconds >= duration {
+          playNext(manualTrigger: false)
+        } else {
+          activateAudioSession()
+          resumeWithOptionalFade()
+          schedulePreloadUpcoming()
         }
+      } else {
+        loadCurrentTrack(song)
       }
     } else if let first = queue.first ?? libraryStore.favorites.first ?? libraryStore.recentHistory.first {
       play(song: first)
@@ -318,6 +343,7 @@ final class AudioPlayerManager: ObservableObject {
 
   func playNext(manualTrigger: Bool = true) {
     if !manualTrigger {
+      guard playbackIntent != nil else { return }
       if playMode == .repeatOne, currentSong != nil {
         flushListeningSession(isRepeat: true)
         feedbackRecorded = false
@@ -335,6 +361,10 @@ final class AudioPlayerManager: ObservableObject {
       }
     }
     guard !waitingForNext else { return }
+    if manualTrigger {
+      if playbackIntent == nil { playbackIntent = UUID() }
+      resumeAfterInterruption = false
+    }
     if !hasLoadedCurrentItem, !needsRoamRetry, let currentSong, roam != nil {
       // A direct pick can still be resolving when the user skips it.
       reject(currentSong)
@@ -367,6 +397,7 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   private func advance(retrying: Bool = false) {
+    guard let intent = playbackIntent else { return }
     // A resolver which has not yet enqueued an item must not insert it after
     // the foreground handoff. Keep its reservation for the foreground attempt.
     preloadTask?.cancel()
@@ -389,7 +420,7 @@ final class AudioPlayerManager: ObservableObject {
       } else {
         let token = trackID
         Task {
-          guard token == trackID, pendingStart == nil else { return }
+          guard token == trackID, playbackIntent == intent, pendingStart == nil else { return }
           await startSmartRoaming()
         }
       }
@@ -403,11 +434,11 @@ final class AudioPlayerManager: ObservableObject {
     // contains rows rejected by the preloader.
     let refill = refillIfExhausted()
     advanceTask = Task { [weak self] in
-      guard let self, self.isCurrent(token), self.roam === session else { return }
-      defer { if self.isCurrent(token) { self.waitingForNext = false } }
+      guard let self, self.isCurrent(token, intent: intent), self.roam === session else { return }
+      defer { if self.isCurrent(token, intent: intent) { self.waitingForNext = false } }
       if let refill {
         await refill.value
-        guard self.isCurrent(token), self.roam === session else { return }
+        guard self.isCurrent(token, intent: intent), self.roam === session else { return }
         // Only an explicit retry can revisit failed candidates. Give fresh
         // results priority, even when the old batch has one broken row left.
         if retrying, let session, session.eligibleCount(avoiding: self.failedKeys) == 0 {
@@ -415,14 +446,14 @@ final class AudioPlayerManager: ObservableObject {
         }
       }
       var next = await self.resolveNext(token: token, preload: false)
-      guard self.isCurrent(token), self.roam === session else { return }
+      guard self.isCurrent(token, intent: intent), self.roam === session else { return }
       // The last eligible track may have failed in the foreground. Allow one
       // refill for this advance, never recursively refill a broken batch.
       if next == nil, refill == nil, let recovery = self.refillIfExhausted() {
         await recovery.value
-        guard self.isCurrent(token), self.roam === session else { return }
+        guard self.isCurrent(token, intent: intent), self.roam === session else { return }
         next = await self.resolveNext(token: token, preload: false)
-        guard self.isCurrent(token), self.roam === session else { return }
+        guard self.isCurrent(token, intent: intent), self.roam === session else { return }
       }
       if let next {
         self.changeTrack(to: next.track.song, reason: next.reason, prepared: next)
@@ -446,14 +477,19 @@ final class AudioPlayerManager: ObservableObject {
     !Task.isCancelled && trackID == token
   }
 
+  private func isCurrent(_ token: UUID, intent: UUID) -> Bool {
+    isCurrent(token) && playbackIntent == intent
+  }
+
   /// Resolve and insert/activate in the same bounded loop. Failed tracks stay
   /// out of this attempt, but remain available for an explicit retry.
   private func resolveNext(token: UUID, preload: Bool) async -> PreparedNextTrack? {
+    guard let intent = playbackIntent else { return nil }
     let scoped = roam != nil || queueArtist != nil
     let session = roam
-    while isCurrent(token), failuresThisAttempt < Self.maxAttempts, let pick = nextSelection() {
+    while isCurrent(token, intent: intent), failuresThisAttempt < Self.maxAttempts, let pick = nextSelection() {
       let resolved = try? await output.resolve(pick.song)
-      guard isCurrent(token), roam === session else { return nil }
+      guard isCurrent(token, intent: intent), roam === session else { return nil }
       if let resolved, (preload ? output.enqueue(resolved) : output.activate(resolved, queued: false)) {
         return PreparedNextTrack(track: resolved, reason: pick.reason)
       }
@@ -702,14 +738,14 @@ final class AudioPlayerManager: ObservableObject {
   func schedulePreloadUpcoming(delay: UInt64 = 2_500_000_000) -> Task<Void, Never>? {
     guard !waitingForNext else { return nil }
     cancelPreload()
-    guard currentSong != nil, hasLoadedCurrentItem, playMode != .repeatOne else { return nil }
+    guard let intent = playbackIntent, currentSong != nil, hasLoadedCurrentItem, playMode != .repeatOne else { return nil }
     let token = trackID
     let task = Task { [weak self] in
       try? await Task.sleep(nanoseconds: delay)
-      guard let self, self.isCurrent(token) else { return }
-      defer { if self.isCurrent(token) { self.preloadTask = nil } }
+      guard let self, self.isCurrent(token, intent: intent) else { return }
+      defer { if self.isCurrent(token, intent: intent) { self.preloadTask = nil } }
       guard let prepared = await self.resolveNext(token: token, preload: true),
-            self.isCurrent(token) else { return }
+            self.isCurrent(token, intent: intent) else { return }
       // Own the inserted item immediately, even while metadata is in flight.
       self.preparedNext = prepared
       let song = prepared.track.song
@@ -720,7 +756,7 @@ final class AudioPlayerManager: ObservableObject {
         self.artworkCache[url] = cover
       }
       let parsed = await lines
-      guard self.isCurrent(token), self.preparedNext?.track.song.id == song.id else { return }
+      guard self.isCurrent(token, intent: intent), self.preparedNext?.track.song.id == song.id else { return }
       self.preparedNext?.lyrics = parsed
     }
     preloadTask = task
@@ -730,6 +766,7 @@ final class AudioPlayerManager: ObservableObject {
   // MARK: - Atomic Smooth Audio Fade (Prevents CarPlay / Bluetooth Race Conditions)
 
   private func resumeWithOptionalFade() {
+    guard playbackIntent != nil else { return }
     fadeTask?.cancel()
     fadeGeneration += 1
     let gen = fadeGeneration
@@ -762,7 +799,7 @@ final class AudioPlayerManager: ObservableObject {
     }
   }
 
-  private func pauseWithOptionalFade() {
+  private func pauseWithOptionalFade(enabled: Bool) {
     fadeTask?.cancel()
     fadeGeneration += 1
     let gen = fadeGeneration
@@ -770,7 +807,7 @@ final class AudioPlayerManager: ObservableObject {
     lastTickDate = nil
     updateNowPlayingInfo(includeArtwork: false)
 
-    if !audioFadeEnabled {
+    if !enabled {
       player.pause()
       player.volume = 1.0
       return
@@ -794,19 +831,23 @@ final class AudioPlayerManager: ObservableObject {
 
   // MARK: - Internal Playback Preparation
 
-  private func prepareAndStartPlayback(song: Song) async {
+  private func loadCurrentTrack(_ song: Song) {
+    guard let intent = playbackIntent else { return }
     let token = trackID
-    guard isCurrent(token) else { return }
+    loadTask?.cancel()
     isLoadingTrack = true
-    defer { if isCurrent(token) { isLoadingTrack = false } }
-    do {
-      let resolved = try await output.resolve(song)
-      guard isCurrent(token) else { return }
-      guard output.activate(resolved, queued: false) else { throw URLError(.cannotDecodeContentData) }
-      finishActivation(resolved, loadMetadata: true)
-    } catch {
-      guard isCurrent(token) else { return }
-      handleLoadFailure(song, message: error.localizedDescription)
+    loadTask = Task { [weak self] in
+      guard let self, self.isCurrent(token, intent: intent) else { return }
+      defer { if self.isCurrent(token, intent: intent) { self.isLoadingTrack = false } }
+      do {
+        let resolved = try await self.output.resolve(song)
+        guard self.isCurrent(token, intent: intent) else { return }
+        guard self.output.activate(resolved, queued: false) else { throw URLError(.cannotDecodeContentData) }
+        self.finishActivation(resolved, loadMetadata: true)
+      } catch {
+        guard self.isCurrent(token, intent: intent) else { return }
+        self.handleLoadFailure(song, message: error.localizedDescription)
+      }
     }
   }
 
@@ -814,23 +855,12 @@ final class AudioPlayerManager: ObservableObject {
     let token = trackID
     currentQuality = track.quality
     isPlayingOffline = track.isOffline
+    guard playbackIntent != nil else { return }
     if loadMetadata {
       Task { [weak self] in await self?.loadLyricsAndArtwork(for: track.song, token: token) }
     }
     if let item = track.item {
-      itemObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-        Task { @MainActor [weak self] in
-          guard let self, self.trackID == token, item === self.player.currentItem else { return }
-          switch item.status {
-          case .readyToPlay: self.confirmPlayback()
-          case .failed:
-            self.itemObservation = nil
-            self.handleLoadFailure(track.song, message: item.error?.localizedDescription ?? "音频不可用")
-          default: break
-          }
-        }
-      }
-      if item.status == .readyToPlay { confirmPlayback() }
+      observeCurrentItem(item, song: track.song)
       activateAudioSession()
       resumeWithOptionalFade()
     } else {
@@ -840,8 +870,48 @@ final class AudioPlayerManager: ObservableObject {
     }
   }
 
+  private func stopObservingCurrentItem() {
+    itemObservation = nil
+    if let endObserver {
+      NotificationCenter.default.removeObserver(endObserver)
+      self.endObserver = nil
+    }
+  }
+
+  private func observeCurrentItem(_ item: AVPlayerItem, song: Song) {
+    stopObservingCurrentItem()
+    guard let intent = playbackIntent else { return }
+    let token = trackID
+    itemObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+      Task { @MainActor [weak self] in
+        guard let self, self.isCurrent(token, intent: intent), item === self.player.currentItem else { return }
+        switch item.status {
+        case .readyToPlay: self.confirmPlayback()
+        case .failed:
+          self.stopObservingCurrentItem()
+          self.handleLoadFailure(song, message: item.error?.localizedDescription ?? "音频不可用")
+        default: break
+        }
+      }
+    }
+    if registerSystemControls {
+      endObserver = NotificationCenter.default.addObserver(
+        forName: .AVPlayerItemDidPlayToEndTime,
+        object: item,
+        queue: .main
+      ) { [weak self, weak item] _ in
+        Task { @MainActor [weak self, weak item] in
+          guard let self, let item, self.isCurrent(token, intent: intent),
+                item === self.player.currentItem else { return }
+          self.playNext(manualTrigger: false)
+        }
+      }
+    }
+    if item.status == .readyToPlay { confirmPlayback() }
+  }
+
   private func confirmPlayback() {
-    guard !hasLoadedCurrentItem, let song = currentSong else { return }
+    guard playbackIntent != nil, !hasLoadedCurrentItem, let song = currentSong else { return }
     hasLoadedCurrentItem = true
     failedKeys.removeAll()
     failuresThisAttempt = 0
@@ -858,6 +928,7 @@ final class AudioPlayerManager: ObservableObject {
   }
 
   private func handleLoadFailure(_ song: Song, message: String) {
+    guard playbackIntent != nil, currentSong?.id == song.id else { return }
     isPlaying = false
     hasLoadedCurrentItem = false
     guard roam != nil || queueArtist != nil else {
@@ -1025,7 +1096,7 @@ final class AudioPlayerManager: ObservableObject {
   private func adoptPlayer(_ candidate: AVQueuePlayer) {
     let observing = timeObserverToken != nil
     timeControlObservation?.invalidate()
-    itemObservation = nil
+    stopObservingCurrentItem()
     if let token = timeObserverToken {
       player.removeTimeObserver(token)
       timeObserverToken = nil
@@ -1049,6 +1120,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         switch status {
         case .playing:
+          guard self.playbackIntent != nil else { return }
           self.isPlaying = true
           self.updateNowPlayingInfo(includeArtwork: false, explicitRate: 1.0)
         case .waitingToPlayAtSpecifiedRate:
@@ -1097,19 +1169,6 @@ final class AudioPlayerManager: ObservableObject {
 
   private func setupPlayerObservers() {
     observeActivePlayer()
-    endObserver = NotificationCenter.default.addObserver(
-      forName: .AVPlayerItemDidPlayToEndTime,
-      object: nil,
-      queue: .main
-    ) { [weak self] note in
-      Task { @MainActor [weak self] in
-        guard let self = self else { return }
-        if let item = note.object as? AVPlayerItem, item === self.player.currentItem {
-          self.playNext(manualTrigger: false)
-        }
-      }
-    }
-
     interruptionObserver = NotificationCenter.default.addObserver(
       forName: AVAudioSession.interruptionNotification,
       object: nil,
@@ -1121,18 +1180,16 @@ final class AudioPlayerManager: ObservableObject {
       Task { @MainActor [weak self] in
         guard let self = self else { return }
         if type == .began {
-          self.abandonStart()
-          self.stopAdvancing()
-          self.fadeTask?.cancel()
-          self.fadeGeneration += 1
-          self.player.pause()
-          self.isPlaying = false
-          self.lastTickDate = nil
-          self.updateNowPlayingInfo(includeArtwork: false, explicitRate: 0.0)
-        } else if type == .ended,
-                  let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
-                  AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
-          self.resumeWithOptionalFade()
+          let wasPlaying = self.resumeAfterInterruption || self.playbackIntent != nil
+          self.suspendPlayback(fade: false)
+          self.resumeAfterInterruption = wasPlaying
+        } else if type == .ended {
+          let shouldResume = self.resumeAfterInterruption
+          self.resumeAfterInterruption = false
+          if shouldResume, let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+             AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+            self.resumePlayback()
+          }
         }
       }
     }
@@ -1147,15 +1204,7 @@ final class AudioPlayerManager: ObservableObject {
             let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
       if reason == .oldDeviceUnavailable {
         Task { @MainActor [weak self] in
-          guard let self = self else { return }
-          self.abandonStart()
-          self.stopAdvancing()
-          self.fadeTask?.cancel()
-          self.fadeGeneration += 1
-          self.player.pause()
-          self.isPlaying = false
-          self.lastTickDate = nil
-          self.updateNowPlayingInfo(includeArtwork: false, explicitRate: 0.0)
+          self?.suspendPlayback(fade: false)
         }
       }
     }
@@ -1167,8 +1216,9 @@ final class AudioPlayerManager: ObservableObject {
     center.playCommand.isEnabled = true
     center.playCommand.addTarget { [weak self] _ in
       Task { @MainActor [weak self] in
-        guard let self = self, !self.isPlaying else { return }
-        self.togglePlayPause()
+        guard let self, !self.isPlaying, !self.isLoadingTrack, !self.waitingForNext,
+              self.pendingStart == nil else { return }
+        self.resumePlayback()
       }
       return .success
     }

@@ -730,6 +730,111 @@ final class ContinuousPlaybackTests: XCTestCase {
   }
 
   @MainActor
+  func testEndArrivingAfterPauseDoesNotRestartPlaybackDuringChannelPreparation() async throws {
+    let output = FixtureOutput()
+    let player = makePlayer(at: try temporaryDirectory(), output: output)
+    let tracks = artistSongs(3)
+    player.playArtist(singer, song: tracks[0], in: tracks)
+    await player.loadTask?.value
+    await player.schedulePreloadUpcoming(delay: 0)?.value
+
+    let candidate = song(42)
+    let gate = ResponseGate()
+    output.readinessGates[candidate.id] = gate
+    let session = RoamSession(channel: .freshExplore, excluded: [], initial: [candidate]) { _, _ in [] }
+    let start = Task { await player.beginRoam(session, selected: candidate) }
+    await gate.waitForRequest()
+    player.pausePlayback()
+
+    // The end callback can run during the fade or after the observer is removed.
+    player.playNext(manualTrigger: false)
+    await player.advanceTask?.value
+    gate.finish()
+    let tookOver = await start.value
+    XCTAssertFalse(tookOver)
+    XCTAssertFalse(player.isPlaying)
+    XCTAssertFalse(player.waitingForNext)
+    XCTAssertEqual(player.currentSong?.id, tracks[0].id)
+    XCTAssertEqual(player.queueArtist, singer)
+    XCTAssertEqual(output.started, [tracks[0].id])
+
+    player.playMode = .repeatOne
+    player.playNext(manualTrigger: false)
+    XCTAssertFalse(player.isPlaying)
+    player.playNext()
+    await player.advanceTask?.value
+    XCTAssertTrue(player.isPlaying)
+    XCTAssertEqual(output.started, [tracks[0].id, tracks[1].id])
+  }
+
+  @MainActor
+  func testPausedDirectResolutionIgnoresLateSuccessAndFailure() async throws {
+    for fails in [false, true] {
+      let directory = try temporaryDirectory()
+      let output = FixtureOutput()
+      let player = makePlayer(at: directory, output: output)
+      let tracks = artistSongs(2)
+      let first = tracks[0]
+      let old = ResponseGate()
+      output.delays[first.id] = old
+      if fails { output.blocked.insert(first.id) }
+      player.playArtist(singer, song: first, in: tracks)
+      await old.waitForRequest()
+      let oldLoad = player.loadTask
+
+      // Exercise the user-facing toggle while the initial load is pending.
+      player.togglePlayPause()
+      XCTAssertFalse(player.isLoadingTrack)
+      XCTAssertTrue(oldLoad?.isCancelled == true)
+      old.finish()
+      await oldLoad?.value
+      await player.advanceTask?.value
+      XCTAssertFalse(player.isPlaying)
+      XCTAssertFalse(player.waitingForNext)
+      XCTAssertFalse(player.needsRoamRetry)
+      XCTAssertEqual(player.currentSong?.id, first.id)
+      XCTAssertEqual(output.attempts, [first.id])
+      XCTAssertTrue(output.started.isEmpty)
+      XCTAssertTrue(LibraryStore(directory: directory).recentHistory.isEmpty)
+
+      output.delays.removeAll()
+      output.blocked.removeAll()
+      player.togglePlayPause()
+      await player.loadTask?.value
+      XCTAssertTrue(player.isPlaying)
+      XCTAssertEqual(output.started, [first.id])
+    }
+  }
+
+  @MainActor
+  func testCancelledResolutionCannotFinishNewLoadOfSameSong() async throws {
+    let output = FixtureOutput()
+    let player = makePlayer(at: try temporaryDirectory(), output: output)
+    let tracks = artistSongs(2)
+    let first = tracks[0]
+    let old = ResponseGate(), current = ResponseGate()
+    output.delays[first.id] = old
+    player.playArtist(singer, song: first, in: tracks)
+    await old.waitForRequest()
+    let oldLoad = player.loadTask
+    player.pausePlayback()
+    output.delays[first.id] = current
+    player.togglePlayPause()
+    await current.waitForRequest()
+
+    old.finish()
+    await oldLoad?.value
+    XCTAssertTrue(player.isLoadingTrack)
+    XCTAssertFalse(player.isPlaying)
+    XCTAssertTrue(output.started.isEmpty)
+    current.finish()
+    await player.loadTask?.value
+    XCTAssertFalse(player.isLoadingTrack)
+    XCTAssertTrue(player.isPlaying)
+    XCTAssertEqual(output.started, [first.id])
+  }
+
+  @MainActor
   func testSingleSupportedChartStartsAndRefillsWithoutSearchHits() async throws {
     for platform in [MusicPlatform.kw, .kg] {
       let output = FixtureOutput()
